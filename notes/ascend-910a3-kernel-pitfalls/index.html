@@ -1,0 +1,1132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ascend 910 A3 算子调优踩坑与证伪笔记 · xLLM Notes</title>
+  <link rel="stylesheet" href="../../assets/theme.css">
+  <style>
+    /* Page-local interactive widget styles (warm-paper & dark-mode aware) */
+    .sim-grid {
+      display: grid;
+      grid-template-columns: 1fr 196px 1fr;
+      gap: 14px;
+      align-items: stretch;
+    }
+    .sim-node {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 13px 14px;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 0.2s ease, background 0.2s ease;
+    }
+    .sim-node.state-active { border-color: var(--accent); background: var(--accent-soft); }
+    .sim-node.state-stall { border-color: var(--danger); background: var(--danger-soft); }
+    .sim-node.state-ok { border-color: var(--ok); background: var(--ok-soft); }
+    .sim-node-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 650;
+      color: var(--ink);
+    }
+    .sim-pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--muted);
+    }
+    .sim-pill.warn { color: var(--terra); border-color: var(--terra-border); background: var(--terra-soft); }
+    .sim-pill.bad { color: var(--danger); border-color: var(--danger-border); background: var(--danger-soft); }
+    .sim-pill.ok { color: var(--ok); border-color: var(--ok-border); background: var(--ok-soft); }
+    .sim-op {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      padding: 7px 9px;
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      color: var(--ink);
+      min-height: 52px;
+    }
+    .sim-latches {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 10px;
+    }
+    .latch-box {
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+      background: var(--surface);
+      text-align: center;
+      transition: all 0.2s ease;
+    }
+    .latch-box.bit-1 { border-color: var(--accent); background: var(--accent-soft); }
+    .latch-box.bit-merged { border-color: var(--danger); background: var(--danger-soft); }
+    .latch-box.bit-ok { border-color: var(--ok); background: var(--ok-soft); }
+    .latch-name {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .latch-val {
+      font-family: var(--font-mono);
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--ink);
+      line-height: 1.2;
+    }
+    .latch-note {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 4px;
+      min-height: 17px;
+    }
+    .step-dots {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 14px;
+    }
+    .step-dot {
+      padding: 3px 9px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .step-dot.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    /* L2 Simulator */
+    .l2-controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 16px;
+      font-size: 13.5px;
+    }
+    .l2-slider-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      flex: 1 1 240px;
+    }
+    .l2-slider-wrap input[type="range"] {
+      flex: 1;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .l2-readout {
+      font-family: var(--font-mono);
+      font-weight: 650;
+      color: var(--ink);
+      min-width: 112px;
+    }
+    .l2-meter-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-bottom: 6px;
+      font-family: var(--font-mono);
+    }
+    .l2-bar-track {
+      position: relative;
+      height: 30px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line-strong);
+      background: var(--surface-alt);
+      overflow: hidden;
+      display: flex;
+    }
+    .l2-seg {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      transition: width 0.22s ease, opacity 0.22s ease;
+    }
+    .l2-seg.weights { background: var(--accent); color: #fff; }
+    .l2-seg.state-ok { background: var(--ok); color: #fff; }
+    .l2-seg.state-spill { background: var(--danger); color: #fff; }
+    .l2-seg.evicted {
+      background: repeating-linear-gradient(
+        -45deg,
+        var(--danger-soft),
+        var(--danger-soft) 6px,
+        var(--surface-alt) 6px,
+        var(--surface-alt) 12px
+      );
+      color: var(--danger);
+      border-right: 1px dashed var(--danger);
+    }
+    .l2-stats {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+    .l2-stat {
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+    }
+    .l2-stat-k { font-size: 11.5px; color: var(--muted); }
+    .l2-stat-v {
+      font-family: var(--font-mono);
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-top: 3px;
+    }
+    .l2-stat-v.ok { color: var(--ok); }
+    .l2-stat-v.bad { color: var(--danger); }
+    .l2-stat-v.warn { color: var(--terra); }
+
+    /* I-Cache gauge */
+    .icache-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin: 16px 0;
+    }
+    .icache-row {
+      display: grid;
+      grid-template-columns: 185px 1fr 165px;
+      gap: 12px;
+      align-items: center;
+      font-size: 13px;
+    }
+    .icache-name { font-family: var(--font-mono); color: var(--ink); font-weight: 600; }
+    .icache-track {
+      position: relative;
+      height: 18px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-alt);
+      border: 1px solid var(--line);
+    }
+    .icache-limit {
+      position: absolute;
+      left: 80%;
+      top: -4px;
+      bottom: -4px;
+      width: 2px;
+      background: var(--terra);
+      z-index: 2;
+    }
+    .icache-fill {
+      height: 100%;
+      border-radius: 3px;
+    }
+    .icache-fill.ok { background: var(--ok); }
+    .icache-fill.warn { background: var(--terra); }
+    .icache-fill.bad { background: var(--danger); }
+    .icache-meta { font-family: var(--font-mono); font-size: 12px; color: var(--muted); text-align: right; }
+
+    @media (max-width: 780px) {
+      .sim-grid { grid-template-columns: 1fr; }
+      .l2-stats { grid-template-columns: 1fr; }
+      .icache-row { grid-template-columns: 1fr; gap: 4px; }
+      .icache-meta { text-align: left; }
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-inner">
+      <span class="brand"><a href="../../">xLLM Notes</a></span>
+      <span class="crumb">/ notes / ascend-910a3-kernel-pitfalls</span>
+    </div>
+  </div>
+
+  <div class="page">
+    <header>
+      <div class="eyebrow">Notes · Ascend 910 A3 · CANN 9.0 / 9.1</div>
+      <h1>Ascend 910 A3 算子调优踩坑与证伪笔记</h1>
+      <p class="subtitle">
+        近期在 Ascend 910 A3（CANN 9.0.0 / 9.1.0）上做 Qwen3.5-27B、Qwen3.5-35B-A3B 等模型的 AscendC / Triton-Ascend 融合核与跨卡通信核调优时，踩出的硬件行为、编译器边界，以及一批在孤立微基准里看着合理、真机全链路却证伪回退的方案。
+      </p>
+      <div class="meta">
+        <span class="tag accent">Note</span>
+        <span class="tag">Ascend 910 A3</span>
+        <span class="tag">CANN 9.0 / 9.1</span>
+        <span class="tag">AscendC &amp; Triton</span>
+        <span class="tag">2026-12-18</span>
+      </div>
+    </header>
+
+    <nav class="toc" aria-label="目录">
+      <a href="#baseline">1. 硬件参数基线</a>
+      <a href="#notify">2. aclrtNotify 1-bit 死锁</a>
+      <a href="#l2">3. 192 MiB L2 与冷 HBM</a>
+      <a href="#multi-die">4. 单卡微基准 vs 4-Die</a>
+      <a href="#icache">5. 16 KiB I-Cache 与 507028</a>
+      <a href="#numeric">6. 数值、CANN 边界与验证</a>
+      <a href="#rejected">7. 已证伪方向清单</a>
+    </nav>
+
+    <main>
+      <section id="baseline">
+        <h2>1. 硬件参数与适用范围</h2>
+        <p>
+          下面所有现象都来自 Ascend 910_9382 A3 单卡/多卡真机，配套 CANN <code>9.0.0</code> 与 <code>9.1.0</code>。如果换到下一代芯片或 CANN 大版本，部分错误码和缓存阈值可能会变，但“热 L2 骗局”、“单卡测不出跨卡重叠冲突”、“随机正态单测盖不住强相关溢出”这几类排障规律基本通用。
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>单 Die 物理项</th>
+                <th>实测参考值</th>
+                <th>写核时直接受它约束的地方</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>有效 HBM 带宽</td>
+                <td>约 <code>1.46 TB/s</code>（单核组可达 <code>1.38–1.45 TB/s</code>）</td>
+                <td>Decode 几乎全卡在 HBM 带宽，省一次大张量读写比抠几十条指令值钱得多</td>
+              </tr>
+              <tr>
+                <td>BF16 Cube 算力</td>
+                <td><code>376 TFLOPS</code></td>
+                <td>Prefill 看 Cube 利用率和 AIC/AIV 流水重叠，关注 tile 切分与对齐</td>
+              </tr>
+              <tr>
+                <td>HBM / L2 Cache</td>
+                <td><code>64 GiB</code> HBM / <code>192 MiB</code> L2</td>
+                <td>超过 192 MiB 的流式状态访问不绕过 L2 会把后续层权重顶出去</td>
+              </tr>
+              <tr>
+                <td>核拓扑 / AIV I-Cache</td>
+                <td><code>24 AIC + 48 AIV</code>，AIV <code>.text &lt;= 16 KiB</code></td>
+                <td>持久化向量核按 48 核设网格；AIV 代码段超过 16 KiB 容易出现明显掉速</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="notify">
+        <h2>2. <code>aclrtNotify</code> 是 1-bit 闩锁，且 A3 忽略 <code>timeout_ms</code></h2>
+        <p>
+          <strong>现象：</strong>用自定义跨卡通信核替换 HCCL 后，TP2/TP4 Prefill 服务每跑大约 9,000 个请求会偶发卡死，上层走到 60s HTTP 503 或 120s KV push 超时。用 GDB 看进程，<code>acl_thread</code> 空闲，双卡都停在同步点，<code>plog</code> 里一条报错都没有。
+        </p>
+        <p>
+          <strong>根因（两条叠在一起）：</strong>
+        </p>
+        <ol>
+          <li><code>aclrtNotify</code> 底层是 <strong>1-bit 二进制闩锁</strong>，不是计数信号量。前一次 <code>aclrtRecordNotify</code> 还没被对端消费，再发一次只会合并成 1 次信号，丢掉一次唤醒。</li>
+          <li><code>aclrtWaitAndResetNotify(notify, stream, timeout_ms)</code> 在 A3 硬件上直接忽略 <code>timeout_ms</code>，丢信号之后就是永久阻塞。</li>
+        </ol>
+        <p>
+          最早的写法是在一段 ~8 µs 的归约前后连续复用了同一个 <code>notify[4]</code>（或者不同通信阶段共用 <code>notify[0]</code>）。正常情况下两卡齐头并进看不出问题；一旦某张卡被调度或带宽抖动拖慢超过 ~8 µs，就会出现下面这个吞信号死锁——可以点步进器切换“单槽复用”和“双槽隔离”对比：
+        </p>
+
+        <!-- Interactive Demo 1: aclrtNotify 1-bit Latch Stepper -->
+        <div class="demo-box" id="notify-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互演示：<code>aclrtNotify</code> 1-bit 闩锁吞信号与双槽隔离 <span class="demo-badge">Stepper</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn danger-active" id="notify-mode-bug">单槽复用（会死锁）</button>
+              <button type="button" class="demo-btn" id="notify-mode-safe">独立 READY/DONE 双槽</button>
+              <button type="button" class="demo-btn" id="notify-prev">上一步</button>
+              <button type="button" class="demo-btn" id="notify-next">下一步</button>
+              <button type="button" class="demo-btn" id="notify-reset">重置</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="sim-grid">
+              <div class="sim-node" id="sim-r0">
+                <div class="sim-node-head">
+                  <span>Rank 0（快卡）</span>
+                  <span class="sim-pill" id="sim-r0-pill">就绪</span>
+                </div>
+                <div class="sim-op" id="sim-r0-op">准备发出阶段 1 通知</div>
+              </div>
+
+              <div class="sim-latches" id="sim-latches">
+                <!-- Populated by script -->
+              </div>
+
+              <div class="sim-node" id="sim-r1">
+                <div class="sim-node-head">
+                  <span>Rank 1（抖动慢 &gt; 8 µs）</span>
+                  <span class="sim-pill" id="sim-r1-pill">落后</span>
+                </div>
+                <div class="sim-op" id="sim-r1-op">尚未进入阶段 1 Wait</div>
+              </div>
+            </div>
+            <div class="step-dots" id="notify-dots" aria-label="步骤选择"></div>
+          </div>
+          <div class="demo-caption" id="notify-caption"></div>
+        </div>
+
+        <p>
+          类似的时序坑在 4 卡层次化通信（<code>PrefillTp4PeerNorm Hier2</code>，提交 <code>54994d904</code>）里又冒过一次：SIO 直连的快卡对提前触发了 <code>in-slot read-done (isr)</code>，把 <code>notify[2+slot]</code> 覆写在了较慢的 HCCS 对端消费之前。把 <code>isr</code> 严格挪到 Stage-2 4-rank barrier（<code>sbl</code>）和 <code>hier2_norm</code> 之后才彻底消掉，且不增加额外 notify 槽位和延迟。
+        </p>
+
+        <div class="tabs">
+          <div class="tab-bar" role="tablist">
+            <button type="button" class="tab-btn" role="tab" data-tab="hier-bad" aria-selected="true"><span class="dot bad"></span>错误：isr 紧跟 Stage-1（偶发覆写）</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="hier-good" aria-selected="false"><span class="dot good"></span>正确：isr 挪到 4-rank barrier 后</button>
+          </div>
+          <div class="tab-panel" data-panel="hier-bad">
+            <p>SIO 直连卡对（Rank 0/1）比跨 HCCS 对端快，可能在上一轮 <code>notify[2+slot]</code> 还没被远端读完前就提前写下一轮 <code>isr</code>，导致 1-bit 信号合并丢失。</p>
+            <pre><code>// Stage 1: SIO intra-pair reduce
+record_sio_ready();
+wait_sio_ready();
+sio_reduce();
+record_isr(notify[2 + slot]);   // 危险：远端 HCCS rank 可能还未消费上一轮 notify[2+slot]
+
+// Stage 2: Cross-HCCS 4-rank barrier + norm
+record_sbl();
+wait_sbl();
+hier2_norm();</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="hier-good" hidden>
+            <p>不加任何额外 notify 槽位，只把 <code>isr</code> 移到 4-rank <code>sbl</code> 屏障和 <code>hier2_norm</code> 之后——此时全部 4 个 rank 都已严格越过上一轮消费点。</p>
+            <pre><code>// Stage 1: SIO intra-pair reduce
+record_sio_ready();
+wait_sio_ready();
+sio_reduce();
+
+// Stage 2: Cross-HCCS 4-rank barrier + norm
+record_sbl();
+wait_sbl();
+hier2_norm();
+record_isr(notify[2 + slot]);   // 安全：全部 4 rank 已完成上一轮读取，零额外延迟</code></pre>
+          </div>
+        </div>
+
+        <div class="callout warning">
+          <strong>硬规则：</strong>相邻阶段、同一阶段前后都禁止复用同一个 notify 槽位；每个同步屏障必须分配独立互斥的 <code>READY</code> / <code>DONE</code> 命名槽位（例如 <code>_SHARDED_HEAD_READY=4 / DONE=5</code>、<code>_PEER_EMBED_READY=6 / DONE=7</code>）。凡是改了跨卡 notify 逻辑，必须写双卡/四卡复现脚本连跑至少 5,000 轮屏障（10,000 次 sync）确认 0 死锁。
+        </div>
+      </section>
+
+      <section id="l2">
+        <h2>3. <code>192 MiB L2</code> 脏驱逐与“热 L2 微基准骗局”</h2>
+        <p>
+          A3 单 Die 的 L2 只有 <code>192 MiB</code>，而大模型的单步状态往往轻松超过这个数。L2 策略设错，在孤立单核微基准里几乎测不出来，一上整模型才暴露。下面两个真实案例可以用交互条直接对照容量账：
+        </p>
+
+        <!-- Interactive Demo 2: 192 MiB L2 Capacity & Dirty Eviction Simulator -->
+        <div class="demo-box" id="l2-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互模拟：192 MiB L2 驻留 vs 脏驱逐 <span class="demo-badge">192 MiB</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn active" id="l2-case-27b">案例 A：27B 48L GDN 交叉点</button>
+              <button type="button" class="demo-btn" id="l2-case-35b">案例 B：35B-A3B MegaGDN dr=2 反伤 LMHead</button>
+            </div>
+          </div>
+
+          <div class="demo-stage">
+            <!-- Mode A controls -->
+            <div id="l2-panel-27b">
+              <div class="l2-controls-row">
+                <label class="l2-slider-wrap">
+                  <span>Batch <code>B</code></span>
+                  <input type="range" id="l2-batch-slider" min="1" max="16" value="14">
+                  <span class="l2-readout" id="l2-batch-val">B = 14 (528.5 MiB)</span>
+                </label>
+                <div class="demo-controls">
+                  <button type="button" class="demo-btn" id="l2-bypass-off">L2 NORMAL（不过滤）</button>
+                  <button type="button" class="demo-btn ok-active" id="l2-bypass-on">CACHE_MODE_DISABLE（绕过 L2）</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Mode B controls -->
+            <div id="l2-panel-35b" hidden>
+              <div class="l2-controls-row">
+                <span>30 层 <code>ssm_state</code> = <code>240 MiB</code>（单步流式读写），对比策略：</span>
+                <div class="demo-controls">
+                  <button type="button" class="demo-btn danger-active" id="l2-dr2-btn">dr=2（AIC NORMAL + AIV DISABLE）</button>
+                  <button type="button" class="demo-btn" id="l2-dr1-btn">dr=1 + LMHead Pin1728（线上基线）</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="l2-meter-label">
+              <span>片上 L2 分布（总容量 192 MiB）</span>
+              <span id="l2-meter-summary"></span>
+            </div>
+            <div class="l2-bar-track" id="l2-bar-track"></div>
+
+            <div class="l2-stats" id="l2-stats"></div>
+          </div>
+
+          <div class="demo-caption" id="l2-caption"></div>
+        </div>
+
+        <h3>案例 A：48 层 GDN <code>ssm_state</code> 的 L2 交叉点</h3>
+        <p>
+          Qwen3.5-27B 的 48 层 GDN 状态每条序列占 <code>37.75 MiB</code>，到 <code>B=14..16</code> 时总状态高达 <code>528–604 MiB</code>，远超 192 MiB L2。如果不给大状态加 <code>CACHE_MODE_DISABLE</code>，读/写状态会把后面 64 层权重从 L2 里洗干净，直接拉慢整步；但如果一刀切全关，小批（<code>B&lt;=3</code>，状态总和小于 192 MiB）反而吃不到 L2 驻留，同样会变慢。因此必须按 192 MiB 容量交叉点门控。
+        </p>
+
+        <h3>案例 B：<code>MegaGDN dr=2</code> 微基准全胜、40 层实机反退</h3>
+        <p>
+          在 Qwen3.5-35B-A3B 上试过把 <code>MegaGDN</code> 改成非对称 L2 策略 <code>dr=2</code>（AIC 走 NORMAL、AIV 走 DISABLE）。单卡 30 层独立冷 HBM 微基准跑出来非常漂亮：<code>B=12..24</code> 全档省 <code>60–170 µs</code>。
+        </p>
+        <p>
+          结果合进 40 层真机服务再采 <code>msprof</code>，发现端到端不快反慢：<code>dr=2</code> 每步让 AIC 把 <code>240 MiB</code> 的 30 层 <code>ssm_state</code> 冲过 <code>192 MiB</code> L2，把原本常驻 L2 里的 <code>lm_head</code> 权重列全顶掉了——导致 <code>Target LMHead</code> 直接暴退 <strong>+86 ~ +142 µs/step</strong>（<code>T=64</code> 从 <code>223 µs</code> 涨到 <code>365 µs</code>），连带 40 层 <code>MegaGDN</code> 自身也慢了 <code>+0.8 ~ +2.8 µs/L</code>。最后老老实实退回 <code>GDN dr=1</code> + <code>LMHead Pin1728</code>。
+        </p>
+
+        <h3>案例 C：远程 IPC 指针禁止设 <code>CACHE_MODE_DISABLE</code>（<code>507035</code>）</h3>
+        <p>
+          试图对跨卡 IPC 导入的 SIO/HCCS 远程指针调用 <code>SetL2CacheHint(CACHE_MODE_DISABLE)</code>，在 A3 上会直接触发驱动异常 <code>ErrCode=507035 (The DDR address of the MTE instruction is out of range)</code>。而如果只关本地 <code>residual/shared</code> 的 L2，又会丢掉写合并与暖 L2 命中，反而慢 <code>+3.0 ~ +12.9 µs</code>。
+        </p>
+
+        <div class="callout">
+          <strong>微基准纪律：</strong>测算子尤其是 L2 策略时，严禁在一个小循环里反复跑同一份权重（测的其实是热 L2 带宽）。每次迭代之间必须穿插 <strong>85–320 MiB</strong> 以上的真实权重矩阵乘或大张量轮转冲刷，把冷 HBM 和下游算子的 L2 驻留一起放进评测链（例如把 30L GDN 和 4-step LMHead 串起来测）。
+        </div>
+      </section>
+
+      <section id="multi-die">
+        <h2>4. 单 Die 微基准为什么经常误判 4-Die HCCS</h2>
+        <p>
+          很多融合核在单卡 64 层真实权重 <code>NPUGraph</code> 上跑得很好，搬到 4-Die 真实 HCCS 集群就出现反向退化。排查下来主要有两个机制：一是跨卡 <code>EVENT_ID</code> 和共享内存排队的真实延迟模型不同；二是<strong>核心资源抢占破坏了原本跨算子的 AIC/AIV 重叠</strong>。
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>算子 / 尝试</th>
+                <th>单 Die 实测表现</th>
+                <th>4-Die 真实 HCCS 表现</th>
+                <th>为什么反转</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>MegaMLP-IPC</code>（<code>rows&lt;=32</code>, <code>MIX_AIC_1_2</code>）</td>
+                <td>64L 真实权重 NPUGraph 10/10 全胜（<code>-0.115..-0.448 ms</code>）</td>
+                <td><code>B=1/2/4/8</code> 全线回退 <code>+0.37 / +0.20 / +0.04 / +0.31 ms</code></td>
+                <td><code>MIX_AIC_1_2</code> 独占全部 48 AIV，堵死了原本可重叠的 <code>PeerNorm (AIV) ↔ GateUp (AIC)</code>；且 <code>rows=4</code> 引入 <code>64 × 5.8 µs</code> 的 FFTS+ 发射税</td>
+              </tr>
+              <tr>
+                <td><code>MegaGDN-v2</code> 中等 Batch（<code>B=8</code>）</td>
+                <td>单算子冷 HBM 正收益</td>
+                <td>比分离 <code>QKVZ(AIC)+V5b+OProj(AIC)</code> 慢 <code>+0.31..+0.56 ms</code></td>
+                <td>同样是阻断了 <code>PeerNorm ↔ QKVZ</code> 重叠；直到 <code>B&gt;=13</code>，<code>L1B</code> 预加载被第 4 个 AIV 波完全掩盖才全面反超（故默认 <code>MIN_BATCH=13</code>）</td>
+              </tr>
+              <tr>
+                <td>无锁软件屏障 <code>gen[bid*8]</code> 替代 <code>aclrtNotify</code></td>
+                <td>单卡本地 HBM 看着省同步开销</td>
+                <td>比 <code>aclrtNotify</code> 慢 <code>+1.72..+6.51 µs/stage</code></td>
+                <td>真实 HCCS 跨卡轮询总线争用远高于本地 HBM</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          现在定下的边界很明确：单 Die 只用来验正确性、投毒确定性和粗筛负收益；只要涉及跨卡 IPC 通信，或者把 <code>AIC_ONLY</code> 算子改成占满 48 AIV 的 <code>MIX_AIC_1_2</code> 核，必须跑完真实 4-Die HCCS 消融才决定默认值（比如提交 <code>720dff028</code> 把 <code>XLLM_ENABLE_W24_MEGA_MLP_IPC</code> 默认回调为 <code>0</code>）。
+        </p>
+      </section>
+
+      <section id="icache">
+        <h2>5. <code>16 KiB</code> AIV I-Cache 悬崖与 <code>507028</code> 静默零输出</h2>
+        <p>
+          下面是一次连环踩坑（对应提交 <code>f1fef7555 → e4eba1437 → 720dff028</code>），很能说明 AscendC 代码体积和符号管理有多敏感：
+        </p>
+
+        <!-- Visual Gauge: AIV .text size vs 16 KiB cliff -->
+        <div class="demo-box">
+          <div class="demo-head">
+            <span class="demo-title">三次迭代 AIV <code>.text</code> 体积与整机延迟对照（红线 = 16.00 KiB I-Cache 阈值）</span>
+          </div>
+          <div class="demo-stage">
+            <div class="icache-list">
+              <div class="icache-row">
+                <div class="icache-name">1. <code>noinline</code> (f1fef7555)</div>
+                <div class="icache-track">
+                  <div class="icache-limit" title="16.00 KiB"></div>
+                  <div class="icache-fill bad" style="width: 78%;"></div>
+                </div>
+                <div class="icache-meta"><code>507028</code> 重复符号 → 全 0</div>
+              </div>
+              <div class="icache-row">
+                <div class="icache-name">2. 无条件 <code>nounroll</code></div>
+                <div class="icache-track">
+                  <div class="icache-limit" title="16.00 KiB"></div>
+                  <div class="icache-fill warn" style="width: 78.1%;"></div>
+                </div>
+                <div class="icache-meta"><code>15.62 KiB</code>，但 V4 +0.88 ms</div>
+              </div>
+              <div class="icache-row">
+                <div class="icache-name">3a. <code>V4 &lt;true&gt;</code> (720dff028)</div>
+                <div class="icache-track">
+                  <div class="icache-limit" title="16.00 KiB"></div>
+                  <div class="icache-fill ok" style="width: 70.45%;"></div>
+                </div>
+                <div class="icache-meta"><code>14.09 KiB</code> 全展开 0 回归</div>
+              </div>
+              <div class="icache-row">
+                <div class="icache-name">3b. <code>MegaGDN &lt;false&gt;</code></div>
+                <div class="icache-track">
+                  <div class="icache-limit" title="16.00 KiB"></div>
+                  <div class="icache-fill ok" style="width: 78.1%;"></div>
+                </div>
+                <div class="icache-meta"><code>15.62 KiB</code> 紧凑 0 重复符号</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <ol>
+          <li>
+            <strong>起因：</strong><code>MegaGDN-v2</code> 的 AIV 代码段膨胀超过了 <code>16 KiB</code> 的 AIV I-Cache 阈值。为了把 <code>.text</code> 压下来，给公共辅助函数 <code>FastStateMatMul8x128</code> 加了 <code>__attribute__((noinline))</code>。
+          </li>
+          <li>
+            <strong>踩到 <code>507028</code>（最危险的是静默全 0）：</strong><code>noinline</code> 导致同一个 <code>.so</code>（<code>libmtp3_d4_gdn_decode.so</code>）内的 multi-ELF fatbin 导出了重复的 <code>GLOBAL .vector</code> 符号。真机加载时 CANN 9.0 <code>rtsBinaryLoadFromData</code> 报错 <code>ErrCode=507028 [kernel duplicate]</code>，并且<strong>核函数直接静默产出全 0 输出</strong>。
+          </li>
+          <li>
+            <strong>修完 <code>507028</code> 却误伤了另一个核：</strong>提交 <code>e4eba1437</code> 把函数改回 <code>__aicore__ inline</code>，并在循环上加了 3 层 <code>#pragma nounroll</code> 和 <code>if (is_first)</code> 分支。<code>507028</code> 消失了，<code>MegaGDN-v2</code> 的 AIV <code>.text</code> 也压到 <code>15.62 KiB &lt;= 16 KiB</code>。但上 8-Die 整机一测，<code>B=12</code> 走 <code>V4 AIV</code>（<code>mtp3_d4_gdn_decode_v2_kernel</code>）时凭空变慢了 <strong>+0.88 ms</strong>（<code>21.20 ms → 22.08 ms</code>）。一查才发现：<code>FastStateMatMul8x128</code> 在 <code>V5/MegaGDN</code> 里是冷回退路径，但在 <code>V4 AIV</code> 里是 100% 热内循环（每步调 48 层 × 144 头 = 6,912 次），而且 <code>V4 AIV</code> 就算全展开也只有 <code>14.09 KiB &lt;= 16 KiB</code>，根本不需要折叠。
+          </li>
+          <li>
+            <strong>最终解法：</strong>在 <code>720dff028</code> 里把辅助函数模板化成 <code>FastStateMatMul8x128&lt;bool UnrollHot&gt;</code>——<code>V4 AIV</code> 调 <code>&lt;true&gt;</code> 保持全展开零分支（<code>14.09 KiB</code>），<code>V5/MegaGDN</code> 冷回退调 <code>&lt;false&gt;</code> 保持紧凑（<code>15.62 KiB</code>），同时在构建后把所有 <code>pd_verify/*.so</code> 的 <strong>ELF AIV <code>.text &lt;= 16.00 KiB</code> 且重复全局符号为 0</strong> 加进了自动审计。
+          </li>
+        </ol>
+
+        <div class="tabs">
+          <div class="tab-bar" role="tablist">
+            <button type="button" class="tab-btn" role="tab" data-tab="ic-bad" aria-selected="false"><span class="dot bad"></span>1. noinline（507028 全 0）</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="ic-warn" aria-selected="false"><span class="dot warn"></span>2. 无条件 nounroll（误伤 V4）</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="ic-good" aria-selected="true"><span class="dot good"></span>3. 模板化 &lt;bool UnrollHot&gt;（最终）</button>
+          </div>
+          <div class="tab-panel" data-panel="ic-bad" hidden>
+            <p>跨 TU / multi-ELF fatbin 导出重复 <code>GLOBAL .vector</code> 符号，真机加载报 <code>507028</code> 且静默输出全 0。</p>
+            <pre><code class="language-cpp">__aicore__ __attribute__((noinline))
+void FastStateMatMul8x128(...) {
+  // multi-ELF fatbin 导出重复 GLOBAL .vector 符号 -> 507028
+}</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="ic-warn" hidden>
+            <p>清除了重复符号，但把 <code>V4 AIV</code> 每步调用 6,912 次的热循环也折叠了，整步平白多花 <code>+0.88 ms</code>。</p>
+            <pre><code class="language-cpp">__aicore__ inline void FastStateMatMul8x128(...) {
+  #pragma nounroll
+  for (int i = 0; i &lt; 8; ++i) {
+    if (is_first) { /* 额外分支打断向量流水 */ }
+  }
+}</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="ic-good">
+            <p>编译期按调用点冷热分别特化：<code>V4 AIV</code> 全展开零分支（<code>14.09 KiB</code>），<code>MegaGDN</code> 冷回退保持紧凑（<code>15.62 KiB</code>）。</p>
+            <pre><code class="language-cpp">template &lt;bool UnrollHot&gt;
+__aicore__ inline void FastStateMatMul8x128(...) {
+  if constexpr (UnrollHot) {
+    // V4 AIV 热循环：全展开 + 零分支 (14.09 KiB &lt;= 16 KiB)
+    #pragma unroll
+    for (int i = 0; i &lt; 8; ++i) { /* ... */ }
+  } else {
+    // V5 / MegaGDN 冷回退：保 I-Cache 不溢出 (15.62 KiB &lt;= 16 KiB)
+    #pragma nounroll
+    for (int i = 0; i &lt; 8; ++i) { /* ... */ }
+  }
+}</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="numeric">
+        <h2>6. 数值坑、CANN 9.0 硬边界与验证底线</h2>
+
+        <h3>6.1 随机正态单测测不出的 NaN：FP16 Neumann 求逆</h3>
+        <p>
+          GDN Prefill 块内三角矩阵求逆曾试过用 FP16 Cube 跑 Neumann 幂次展开。拿 <code>torch.randn</code> 随机正态输入测精度全部通过；但一喂真实权重和真实长记忆头（<code>A_log ≈ -5.56</code>，相邻 key 高度相关 <code>k<sub>i</sub> · k<sub>j</sub> ≈ 0.7–0.9</code>），中间项 <code>N<sup>8</sup></code> 直接冲破 FP16 上限 <code>65504</code> 溢出成 <code>NaN</code>。
+        </p>
+        <p>
+          后面改成了 <strong>48-AIV 精确 FP32 右看前代 + 24-AIC 纯 Cube 32→64→128 Schur 补</strong>，同时把 <code>rho = 0.99..1.0</code> 的强相关合成输入加进了必跑精度单测。
+        </p>
+
+        <h3>6.2 CANN 9.0 / 9.1 几个明确踩过的边界</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>现象 / 错误码</th>
+                <th>触发条件</th>
+                <th>规避方式</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>Mc2AiCpu 507018</code></td>
+                <td>单进程流数触发 <code>stream_id &gt;= 124</code>，开启 <code>presence_penalty=0.2</code> 时容易暴露</td>
+                <td>减少冗余流、在 <code>init_model()</code> 阶段预热通信流，并把 <code>presence_penalty=0.2</code> 列为必跑回归项</td>
+              </tr>
+              <tr>
+                <td><code>FIXP</code> 硬件异常</td>
+                <td><code>MMRS(NZ, aiv)</code> 在 <code>K=4352</code> 且 <code>T ∈ [1536, 2560]</code> 区间触发</td>
+                <td>Prefill 动态 <code>SP + MMRS</code> 门控硬排除 <code>[1536, 2560]</code>（<code>[3072, 32768]</code> 4-Die 全扫正常）</td>
+              </tr>
+              <tr>
+                <td><code>EZ1001</code> / <code>507018</code></td>
+                <td>CANN 9.0.0 4-Die 下直接调 <code>aclnnMatmulAllReduce</code> 或 <code>AGMM(aiv)</code></td>
+                <td>不支持或报错，改用 <code>npu_all_gather_base_mm</code>（权重保 ND）或自研 PeerNorm</td>
+              </tr>
+              <tr>
+                <td>静默算错</td>
+                <td>编译开了 <code>--cce-auto-sync=off</code> 但核函数入口漏调 <code>set_mask_norm()</code></td>
+                <td>核入口强制调用 <code>set_mask_norm()</code>，防止继承上游脏 vector mask 寄存器状态</td>
+              </tr>
+              <tr>
+                <td>偶发 <code>diff=2.9</code></td>
+                <td>自研 GDN Prefill <code>B=1</code> 特化路径漏 <code>PIPE_MTE1↔MTE2</code> 同步且消费 tile 无反压</td>
+                <td>去掉脆弱的 <code>B=1</code> 特化分支，统一走带完整 ping-pong 反压的 <code>varlen</code> 路径，用 500+ 轮交错形状复测</td>
+              </tr>
+              <tr>
+                <td>静态核冷启暴涨</td>
+                <td><code>--graph_capture_sizes</code> 铺了 36 个稠密桶</td>
+                <td>改成“热区稠密 + 外区稀疏”的 31 桶，静态核冷启从 <code>463s</code> 降到 <code>251–260s</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>6.3 写完一个核至少过这四关</h3>
+        <div class="two-col">
+          <div class="panel">
+            <h3>1. 四字节模式 Workspace 投毒</h3>
+            <p>
+              带复用 workspace 或尾部 padding 的核，不能只用零初始化缓冲测一遍。测试前必须轮流用 <code>0x00 / 0x55 / 0x7f / 0xff</code> 填满输出与 workspace，连续对比确定性（<code>det_diff == 0.0</code>），专门抓未初始化尾行和 <code>0x7f/0xff</code> 带来的 NaN 泄漏。
+            </p>
+          </div>
+          <div class="panel">
+            <h3>2. Eager + NPUGraph 双模式门控</h3>
+            <p>
+              Triton-Ascend 核在 Eager 小形状下很容易因为 Python 封装与发射开销反慢。必须双模式扫 <code>T=0, 1, 2, 4, 16, 64, 256, 1024+</code>，任何一档 <code>&lt; 1.00×</code> 就收紧 <code>in_acl_graph()</code> 或 <code>numel</code> 门控，同时给动态步长加 <code>do_not_specialize</code> 防止变长重编。
+            </p>
+          </div>
+        </div>
+
+        <div class="tabs">
+          <div class="tab-bar" role="tablist">
+            <button type="button" class="tab-btn" role="tab" data-tab="poison-bad" aria-selected="false"><span class="dot bad"></span>脆弱单测：全零缓冲</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="poison-good" aria-selected="true"><span class="dot good"></span>标准做法：四字节模式投毒</button>
+          </div>
+          <div class="tab-panel" data-panel="poison-bad" hidden>
+            <p>全 0 缓冲会掩盖漏写尾行、未清零累加器、以及 <code>0x7f/0xff</code> 解释为 BF16/FP16 NaN 后的传染。</p>
+            <pre><code class="language-python">out = torch.zeros_like(ref)
+workspace = torch.zeros(ws_bytes, dtype=torch.uint8, device="npu")
+my_kernel(x, out, workspace)
+assert torch.allclose(out, ref)  # 漏写尾行刚好读到 0，单测假过</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="poison-good">
+            <p>同一输入轮流用四种字节模式污染 output 与 workspace，校验结果与参考一致且四次输出逐位相同（<code>det_diff == 0.0</code>）。</p>
+            <pre><code class="language-python">outputs = []
+for fill_byte in (0x00, 0x55, 0x7F, 0xFF):
+    out.view(torch.uint8).fill_(fill_byte)
+    workspace.fill_(fill_byte)
+    my_kernel(x, out, workspace)
+    assert torch.isfinite(out).all(), f"NaN/Inf leaked under 0x{fill_byte:02x}"
+    outputs.append(out.clone())
+
+for o in outputs[1:]:
+    assert torch.equal(outputs[0], o), "Non-zero det_diff across poison patterns"</code></pre>
+          </div>
+        </div>
+
+        <p>
+          另外两条小习惯：纯搬运/位打包/重排/Greedy 核坚持 <code>torch.equal == True</code>，不放宽误差容忍；每个新核上线前都留好 <code>XLLM_ENABLE_*=0</code> 逃生环境变量，真机出问题可以零重编切回基线。
+        </p>
+      </section>
+
+      <section id="rejected">
+        <h2>7. 已证伪方向清单（测过、放弃、留档）</h2>
+        <p>
+          下面这些方向当时都觉得很有道理，也写出了代码、过了正确性校验，但真机实测没有净收益或者回退。记下来主要是防止后面换人或者过两个月忘了又重做一遍——可以按根因标签快速筛选：
+        </p>
+
+        <div class="filter-bar" data-filter-target="rejected-table">
+          <button type="button" class="filter-pill active" data-filter="all">全部 (10)</button>
+          <button type="button" class="filter-pill" data-filter="l2">L2 缓存</button>
+          <button type="button" class="filter-pill" data-filter="bw">带宽 / 并发重叠</button>
+          <button type="button" class="filter-pill" data-filter="icache">I-Cache / 调度偏斜</button>
+          <button type="button" class="filter-pill" data-filter="layout">布局 / 算子开销</button>
+          <button type="button" class="filter-pill" data-filter="spec">投机收益</button>
+          <span class="filter-count">显示 10 / 10 项</span>
+        </div>
+
+        <div class="table-wrap">
+          <table id="rejected-table">
+            <thead>
+              <tr>
+                <th>方向</th>
+                <th>根因归类</th>
+                <th>真机实测结果</th>
+                <th>放弃原因</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr data-tags="layout">
+                <td>Decode FIA 改 <code>BNSD</code> 布局</td>
+                <td><span class="pill-tag">布局 / 算子开销</span></td>
+                <td>16 层反慢 <code>+0.396 ms</code>，且 <code>max_abs_diff = 5.19e-2</code></td>
+                <td>速度精度双输，保留 <code>BSND</code></td>
+              </tr>
+              <tr data-tags="bw">
+                <td>64L <code>swiglu_down_tp4</code> 做 2/3-Wave K-Streaming</td>
+                <td><span class="pill-tag">带宽 / 并发重叠</span></td>
+                <td>基线 <code>40.17 µs</code> 距零计算地板 <code>38.60 µs</code> 仅差 <code>1.57 µs</code>，实测最多省 <code>0.48–0.87 µs/L</code></td>
+                <td>逼近硬件搬运下界，复杂度不值当</td>
+              </tr>
+              <tr data-tags="layout">
+                <td>Target <code>S=4</code> FIA 改 Prefix-Split <code>S=1 N=24</code></td>
+                <td><span class="pill-tag">布局 / 算子开销</span></td>
+                <td>冷 HBM 下 <code>S=1 N=24</code> 耗 <code>333.5 µs</code>，慢于自研 1-Pass Split-KV（<code>251–262 µs</code>）</td>
+                <td>CANN 通用路径小头开销仍偏高</td>
+              </tr>
+              <tr data-tags="l2">
+                <td>3×Draft FIA 开 <code>L2_MODE_ENABLE</code></td>
+                <td><span class="pill-tag">L2 缓存</span></td>
+                <td>穿插真实 320 MB <code>lm_head</code> L2 冲刷后，全并发被 <code>DIS+DIS</code> 反超</td>
+                <td>热 L2 微基准假正，实际会被 <code>lm_head</code> 洗掉</td>
+              </tr>
+              <tr data-tags="bw">
+                <td><code>B&lt;=4</code> 也强制走 <code>V5-Cube</code> GDN 核</td>
+                <td><span class="pill-tag">带宽 / 并发重叠</span></td>
+                <td><code>C=2/4</code> 整步反慢 <code>+0.17 / +0.24 ms</code></td>
+                <td><code>B&lt;=4</code> 只有 1-wave 没法跨波重叠且双读 <code>S_0</code>，需按 batch 分流 <code>V4-AIV / V5-Cube</code></td>
+              </tr>
+              <tr data-tags="icache">
+                <td>GDN <code>V5</code> 2-AIV 协同 64/64 尾拆分</td>
+                <td><span class="pill-tag">I-Cache / 调度偏斜</span></td>
+                <td>28/28 <code>0.00e+00</code> 等价，但 <code>B=4..16</code> 反慢 <code>+0.03..+0.22 ms/48L</code></td>
+                <td>撞上 16 KiB AIV I-Cache 边界 + MTE2 瓶颈</td>
+              </tr>
+              <tr data-tags="layout">
+                <td>P4 GDN 合并 <code>QKVZ</code> 走 ND <code>AGMM</code> / 合并 <code>ZBA</code></td>
+                <td><span class="pill-tag">布局 / 算子开销</span></td>
+                <td>合并 AGMM 反慢 <code>+6.62..+8.51 ms/48L</code>；合并 ZBA 反慢 <code>+2.51..+3.92 ms/48L</code></td>
+                <td>前者丢掉了 <code>Z</code> 的 <code>FRACTAL_NZ</code> 布局，后者破坏了 1536 瓦片对齐</td>
+              </tr>
+              <tr data-tags="icache">
+                <td>P4 MoE 按 Core 分组 <code>m_idx</code></td>
+                <td><span class="pill-tag">I-Cache / 调度偏斜</span></td>
+                <td>偏斜路由下退化 <code>+56..+224 µs/L</code></td>
+                <td>真实路由偏斜时单个 AIC 串行拖死长尾</td>
+              </tr>
+              <tr data-tags="bw,l2">
+                <td><code>MegaGDN</code> 内加 <code>L1B OProj</code> 预取</td>
+                <td><span class="pill-tag">带宽 / 并发重叠</span></td>
+                <td>32/32 逐位一致，但 10L 冷 HBM 全档退化 <code>+1.16..+4.96 µs/L</code></td>
+                <td>L1B 预取和 AIV <code>StoreState</code> 的 HBM 写抢总线带宽</td>
+              </tr>
+              <tr data-tags="spec">
+                <td>Qwen3.5-35B-A3B 投机解码升 <code>MTP4 (K=4, Q=5)</code></td>
+                <td><span class="pill-tag">投机收益</span></td>
+                <td>500 条真实样本实测步产出仅 <code>+2.97%</code>（<code>2.482 → 2.556</code>），但 D4 单步耗时涨 <code>+5.5%..+6.6%</code></td>
+                <td>TPOT 净退化 <code>+2.5%..+3.6%</code>，该模型当前权重在 <code>MTP3</code> 性价比最高</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <strong>复查条件：</strong>以上证伪结论绑定当前 A3 硬件（192 MiB L2、16 KiB AIV I-Cache）和 CANN 9.0 / 9.1 编译器；MTP4 的结论绑定当前 35B 模型的草稿接受率。如果以后换了新卡、新版 CANN 或重新训过更高接受率的 MTP 头，可以挑对应条目重测，但仍需过冷 HBM 和真机多卡对照。
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script defer src="../../assets/article.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      /* ========== Demo 1: aclrtNotify 1-bit Latch Stepper ========== */
+      const notifyScenarios = {
+        bug: [
+          {
+            label: "0. 初始",
+            r0: { state: "", pill: "就绪", pillCls: "", op: "准备执行阶段 1 通信" },
+            r1: { state: "", pill: "落后 >8 µs", pillCls: "warn", op: "受调度/带宽抖动影响，晚于 Rank 0" },
+            latches: [{ name: "notify[4] (1-bit)", val: "0", cls: "", note: "空闲" }],
+            caption: "初始状态：两个阶段错误地复用了同一个 1-bit 硬件闩锁 notify[4]。"
+          },
+          {
+            label: "1. 首次 Record",
+            r0: { state: "state-active", pill: "Record #1", pillCls: "", op: "Record(notify[4]) → 置 1\n继续跑 ~8 µs 归约" },
+            r1: { state: "", pill: "仍在路上", pillCls: "warn", op: "尚未到达 Wait #1" },
+            latches: [{ name: "notify[4] (1-bit)", val: "1", cls: "bit-1", note: "第 1 次信号已置位" }],
+            caption: "Step 1：Rank 0 完成阶段 1 前半段，把 notify[4] 从 0 置成 1；此时 Rank 1 还没到 Wait。"
+          },
+          {
+            label: "2. 再次 Record 吞信号",
+            r0: { state: "state-stall", pill: "Record #2", pillCls: "bad", op: "8 µs 后再次 Record(notify[4])\n硬件 1-bit 仍是 1！" },
+            r1: { state: "", pill: "即将到达", pillCls: "warn", op: "刚开始进入 Wait #1" },
+            latches: [{ name: "notify[4] (1-bit)", val: "1 (合并!)", cls: "bit-merged", note: "不是计数器：2 次信号合并成 1 次" }],
+            caption: "Step 2（致命点）：Rank 0 跑完 8 µs 归约又写了同一个 notify[4]。因为它是 1-bit 闩锁而不是计数信号量，1 写 1 没有任何增量，第 2 次唤醒直接蒸发。"
+          },
+          {
+            label: "3. 消费唯一信号",
+            r0: { state: "state-active", pill: "等下一轮", pillCls: "", op: "继续推进到下游同步点" },
+            r1: { state: "state-active", pill: "Wait #1 通过", pillCls: "", op: "WaitAndReset(notify[4])\n读到 1 并清零，完成本阶段" },
+            latches: [{ name: "notify[4] (1-bit)", val: "0", cls: "", note: "唯一的 1 已被消费清零" }],
+            caption: "Step 3：Rank 1 终于进入第一次 WaitAndReset，消费掉唯一的那次 1 并把闩锁清回 0。"
+          },
+          {
+            label: "4. 静默永久死锁",
+            r0: { state: "state-stall", pill: "卡在下游", pillCls: "bad", op: "等待 Rank 1 返回结果" },
+            r1: { state: "state-stall", pill: "永久阻塞", pillCls: "bad", op: "WaitAndReset(notify[4], timeout)\n等第 2 次信号 → A3 忽略 timeout_ms！" },
+            latches: [{ name: "notify[4] (1-bit)", val: "0 (死锁)", cls: "bit-merged", note: "永远不会再变 1，plog 0 报错" }],
+            caption: "Step 4：Rank 1 进入第二次 Wait，但 notify[4] 已为 0 且不会再被写；A3 硬件忽略 timeout_ms，双卡静默死锁直到上层 60s HTTP 503。"
+          }
+        ],
+        safe: [
+          {
+            label: "0. 初始",
+            r0: { state: "", pill: "就绪", pillCls: "", op: "准备执行阶段 1 通信" },
+            r1: { state: "", pill: "落后 >8 µs", pillCls: "warn", op: "同样存在 > 8 µs 抖动" },
+            latches: [
+              { name: "READY = notify[4]", val: "0", cls: "", note: "阶段前专用" },
+              { name: "DONE  = notify[5]", val: "0", cls: "", note: "阶段后专用" }
+            ],
+            caption: "独立命名双槽：每个屏障明确区分 READY (4) 与 DONE (5)，相邻阶段永不复用。"
+          },
+          {
+            label: "1. 写 READY",
+            r0: { state: "state-active", pill: "Record READY", pillCls: "", op: "Record(READY[4]) → 置 1\n跑 ~8 µs 归约" },
+            r1: { state: "", pill: "仍在路上", pillCls: "warn", op: "尚未到达 Wait(READY)" },
+            latches: [
+              { name: "READY = notify[4]", val: "1", cls: "bit-1", note: "已置位，等待消费" },
+              { name: "DONE  = notify[5]", val: "0", cls: "", note: "空闲" }
+            ],
+            caption: "Step 1：Rank 0 写 READY[4]=1。"
+          },
+          {
+            label: "2. 写独立 DONE",
+            r0: { state: "state-active", pill: "Record DONE", pillCls: "ok", op: "8 µs 后 Record(DONE[5]) → 置 1\n互不干扰！" },
+            r1: { state: "", pill: "即将到达", pillCls: "warn", op: "准备进入 Wait(READY)" },
+            latches: [
+              { name: "READY = notify[4]", val: "1", cls: "bit-1", note: "完好保留" },
+              { name: "DONE  = notify[5]", val: "1", cls: "bit-ok", note: "独立槽位置位" }
+            ],
+            caption: "Step 2：即使 Rank 0 领先超过 8 µs，第二次写的是独立槽 DONE[5]，不会覆写未被消费的 READY[4]。"
+          },
+          {
+            label: "3. 依次消费 READY",
+            r0: { state: "state-active", pill: "正常推进", pillCls: "", op: "等待对端完成" },
+            r1: { state: "state-active", pill: "通过 READY", pillCls: "ok", op: "WaitAndReset(READY[4]) → 通过\n执行本阶段计算" },
+            latches: [
+              { name: "READY = notify[4]", val: "0", cls: "", note: "已消费清零" },
+              { name: "DONE  = notify[5]", val: "1", cls: "bit-ok", note: "仍在等待第 2 次 Wait" }
+            ],
+            caption: "Step 3：Rank 1 消费 READY[4] 后，DONE[5] 依然完好地停在 1。"
+          },
+          {
+            label: "4. 消费 DONE 完成",
+            r0: { state: "state-ok", pill: "同步完成", pillCls: "ok", op: "无死锁进入下一轮" },
+            r1: { state: "state-ok", pill: "通过 DONE", pillCls: "ok", op: "WaitAndReset(DONE[5]) → 立即通过" },
+            latches: [
+              { name: "READY = notify[4]", val: "0", cls: "bit-ok", note: "干净归零" },
+              { name: "DONE  = notify[5]", val: "0", cls: "bit-ok", note: "干净归零" }
+            ],
+            caption: "Step 4：Rank 1 顺利消费 DONE[5]，双卡零死锁完成本轮屏障（连续 10,000+ 次 sync 验证通过）。"
+          }
+        ]
+      };
+
+      let notifyMode = "bug";
+      let notifyStep = 0;
+
+      const elR0 = document.getElementById("sim-r0");
+      const elR0Pill = document.getElementById("sim-r0-pill");
+      const elR0Op = document.getElementById("sim-r0-op");
+      const elR1 = document.getElementById("sim-r1");
+      const elR1Pill = document.getElementById("sim-r1-pill");
+      const elR1Op = document.getElementById("sim-r1-op");
+      const elLatches = document.getElementById("sim-latches");
+      const elDots = document.getElementById("notify-dots");
+      const elCaption = document.getElementById("notify-caption");
+      const btnBug = document.getElementById("notify-mode-bug");
+      const btnSafe = document.getElementById("notify-mode-safe");
+      const btnPrev = document.getElementById("notify-prev");
+      const btnNext = document.getElementById("notify-next");
+      const btnReset = document.getElementById("notify-reset");
+
+      function renderNotify() {
+        const steps = notifyScenarios[notifyMode];
+        const s = steps[notifyStep];
+
+        elR0.className = "sim-node " + s.r0.state;
+        elR0Pill.className = "sim-pill " + s.r0.pillCls;
+        elR0Pill.textContent = s.r0.pill;
+        elR0Op.textContent = s.r0.op;
+
+        elR1.className = "sim-node " + s.r1.state;
+        elR1Pill.className = "sim-pill " + s.r1.pillCls;
+        elR1Pill.textContent = s.r1.pill;
+        elR1Op.textContent = s.r1.op;
+
+        elLatches.innerHTML = s.latches.map((l) => (
+          `<div class="latch-box ${l.cls}">` +
+          `<div class="latch-name">${l.name}</div>` +
+          `<div class="latch-val">${l.val}</div>` +
+          `<div class="latch-note">${l.note}</div>` +
+          `</div>`
+        )).join("");
+
+        elDots.innerHTML = "";
+        steps.forEach((st, idx) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "step-dot" + (idx === notifyStep ? " active" : "");
+          b.textContent = st.label;
+          b.addEventListener("click", () => { notifyStep = idx; renderNotify(); });
+          elDots.appendChild(b);
+        });
+
+        elCaption.textContent = s.caption;
+        btnPrev.disabled = notifyStep === 0;
+        btnNext.disabled = notifyStep === steps.length - 1;
+        btnBug.className = "demo-btn" + (notifyMode === "bug" ? " danger-active" : "");
+        btnSafe.className = "demo-btn" + (notifyMode === "safe" ? " ok-active" : "");
+      }
+
+      btnBug.addEventListener("click", () => { notifyMode = "bug"; notifyStep = 0; renderNotify(); });
+      btnSafe.addEventListener("click", () => { notifyMode = "safe"; notifyStep = 0; renderNotify(); });
+      btnPrev.addEventListener("click", () => { if (notifyStep > 0) { notifyStep--; renderNotify(); } });
+      btnNext.addEventListener("click", () => {
+        if (notifyStep < notifyScenarios[notifyMode].length - 1) { notifyStep++; renderNotify(); }
+      });
+      btnReset.addEventListener("click", () => { notifyStep = 0; renderNotify(); });
+      renderNotify();
+
+      /* ========== Demo 2: 192 MiB L2 Cache & Dirty Eviction Simulator ========== */
+      const L2_CAP = 192;
+      let l2Case = "27b";
+      let l2Batch = 14;
+      let l2Bypass = true;
+      let l2Dr = 2;
+
+      const btnCase27b = document.getElementById("l2-case-27b");
+      const btnCase35b = document.getElementById("l2-case-35b");
+      const panel27b = document.getElementById("l2-panel-27b");
+      const panel35b = document.getElementById("l2-panel-35b");
+      const sliderB = document.getElementById("l2-batch-slider");
+      const valB = document.getElementById("l2-batch-val");
+      const btnBypassOff = document.getElementById("l2-bypass-off");
+      const btnBypassOn = document.getElementById("l2-bypass-on");
+      const btnDr2 = document.getElementById("l2-dr2-btn");
+      const btnDr1 = document.getElementById("l2-dr1-btn");
+      const elMeterSummary = document.getElementById("l2-meter-summary");
+      const elBarTrack = document.getElementById("l2-bar-track");
+      const elStats = document.getElementById("l2-stats");
+      const elL2Caption = document.getElementById("l2-caption");
+
+      function renderL2() {
+        btnCase27b.className = "demo-btn" + (l2Case === "27b" ? " active" : "");
+        btnCase35b.className = "demo-btn" + (l2Case === "35b" ? " active" : "");
+        panel27b.hidden = l2Case !== "27b";
+        panel35b.hidden = l2Case !== "35b";
+
+        if (l2Case === "27b") {
+          const stateMB = +(l2Batch * 37.75).toFixed(2);
+          const ratio = +(stateMB / L2_CAP).toFixed(2);
+          valB.textContent = `B = ${l2Batch} (${stateMB} MiB)`;
+          btnBypassOff.className = "demo-btn" + (!l2Bypass ? (stateMB > L2_CAP ? " danger-active" : " ok-active") : "");
+          btnBypassOn.className = "demo-btn" + (l2Bypass ? (stateMB <= 120 ? " danger-active" : " ok-active") : "");
+
+          if (l2Bypass) {
+            elMeterSummary.textContent = `ssm_state 绕过 L2 · 后续权重热块稳驻`;
+            elBarTrack.innerHTML =
+              `<div class="l2-seg weights" style="width:62%">64 层热权重 / 激活稳驻 L2</div>`;
+            const isSmall = l2Batch <= 3;
+            elStats.innerHTML =
+              `<div class="l2-stat"><div class="l2-stat-k">48L ssm_state 总量</div><div class="l2-stat-v">${stateMB} MiB (${ratio}× L2)</div></div>` +
+              `<div class="l2-stat"><div class="l2-stat-k">L2 权重驱逐</div><div class="l2-stat-v ok">0 MiB（已绕过）</div></div>` +
+              `<div class="l2-stat"><div class="l2-stat-k">整步建议</div><div class="l2-stat-v ${isSmall ? "warn" : "ok"}">${isSmall ? "小批不宜关 L2" : "正确：保护权重驻留"}</div></div>`;
+            elL2Caption.textContent = isSmall
+              ? `当前 B=${l2Batch} 时 ssm_state 仅 ${stateMB} MiB（远小于 192 MiB），此时一刀切开 CACHE_MODE_DISABLE 反而会白白损失热状态 L2 命中。`
+              : `当前 B=${l2Batch} 时 ssm_state 达 ${stateMB} MiB（${ratio}× L2）。开启 CACHE_MODE_DISABLE 让大状态直走 HBM，避免洗空后续 64 层权重。`;
+          } else {
+            if (stateMB <= 120) {
+              const statePct = Math.round((stateMB / L2_CAP) * 100);
+              const wPct = Math.min(100 - statePct, 38);
+              elMeterSummary.textContent = `合计 ${(stateMB + 72).toFixed(0)} MiB ≤ 192 MiB`;
+              elBarTrack.innerHTML =
+                `<div class="l2-seg weights" style="width:${wPct}%">热权重</div>` +
+                `<div class="l2-seg state-ok" style="width:${statePct}%">ssm_state ${stateMB} MiB</div>`;
+              elStats.innerHTML =
+                `<div class="l2-stat"><div class="l2-stat-k">48L ssm_state 总量</div><div class="l2-stat-v ok">${stateMB} MiB (${ratio}× L2)</div></div>` +
+                `<div class="l2-stat"><div class="l2-stat-k">L2 权重驱逐</div><div class="l2-stat-v ok">基本无冲刷</div></div>` +
+                `<div class="l2-stat"><div class="l2-stat-k">整步建议</div><div class="l2-stat-v ok">正确：吃 L2 驻留红利</div></div>`;
+              elL2Caption.textContent = `小批 B=${l2Batch}（${stateMB} MiB）可以安稳留在 192 MiB L2 里，不绕过反而更快——这就是为什么必须按容量交叉点门控，而不是写死开关。`;
+            } else {
+              const spillX = (stateMB / L2_CAP).toFixed(2);
+              elMeterSummary.textContent = `严重溢出：${stateMB} MiB > 192 MiB（${spillX}×）`;
+              elBarTrack.innerHTML =
+                `<div class="l2-seg evicted" style="width:28%">原权重被洗空</div>` +
+                `<div class="l2-seg state-spill" style="width:72%">ssm_state 脏写冲刷 L2 (${stateMB} MiB)</div>`;
+              elStats.innerHTML =
+                `<div class="l2-stat"><div class="l2-stat-k">48L ssm_state 总量</div><div class="l2-stat-v bad">${stateMB} MiB (${spillX}× L2)</div></div>` +
+                `<div class="l2-stat"><div class="l2-stat-k">L2 权重驱逐</div><div class="l2-stat-v bad">严重洗空后续层权重</div></div>` +
+                `<div class="l2-stat"><div class="l2-stat-k">整步建议</div><div class="l2-stat-v bad">应开启 CACHE_MODE_DISABLE</div></div>`;
+              elL2Caption.textContent = `B=${l2Batch} 时 48 层状态总量达 ${stateMB} MiB，每步把 192 MiB 片上 L2 冲刷 ${spillX} 遍，下游层原本命中的权重全部被迫回冷 HBM 重读。`;
+            }
+          }
+        } else {
+          btnDr2.className = "demo-btn" + (l2Dr === 2 ? " danger-active" : "");
+          btnDr1.className = "demo-btn" + (l2Dr === 1 ? " ok-active" : "");
+          if (l2Dr === 2) {
+            elMeterSummary.textContent = "AIC 冲过 240 MiB ssm_state → LMHead 被顶出 L2";
+            elBarTrack.innerHTML =
+              `<div class="l2-seg evicted" style="width:32%">LMHead 权重被驱逐</div>` +
+              `<div class="l2-seg state-spill" style="width:68%">30L ssm_state (240 MiB &gt; 192 MiB)</div>`;
+            elStats.innerHTML =
+              `<div class="l2-stat"><div class="l2-stat-k">孤立 30L 微基准</div><div class="l2-stat-v ok">-60 ~ -170 µs (假胜)</div></div>` +
+              `<div class="l2-stat"><div class="l2-stat-k">真机 Target LMHead (T=64)</div><div class="l2-stat-v bad">365 µs (+142 µs 暴退)</div></div>` +
+              `<div class="l2-stat"><div class="l2-stat-k">真机 40L MegaGDN 自身</div><div class="l2-stat-v bad">+0.8 ~ +2.8 µs/L</div></div>`;
+            elL2Caption.textContent = "dr=2 让 AIC 侧把 240 MiB 的 30 层状态写穿 192 MiB L2：孤立微基准因为没跑 LMHead 看着省了 60–170 µs，上 40 层真机后直接把常驻 L2 的 LMHead 权重列全顶掉。";
+          } else {
+            elMeterSummary.textContent = "GDN 状态绕过 L2 · LMHead Pin1728 稳驻片上缓存";
+            elBarTrack.innerHTML =
+              `<div class="l2-seg weights" style="width:58%">LMHead Pin1728 权重列稳驻 L2</div>` +
+              `<div class="l2-seg state-ok" style="width:24%">热小张量</div>`;
+            elStats.innerHTML =
+              `<div class="l2-stat"><div class="l2-stat-k">GDN 状态策略</div><div class="l2-stat-v ok">dr=1（不污染 L2）</div></div>` +
+              `<div class="l2-stat"><div class="l2-stat-k">真机 Target LMHead (T=64)</div><div class="l2-stat-v ok">223 µs（稳驻基线）</div></div>` +
+              `<div class="l2-stat"><div class="l2-stat-k">端到端结论</div><div class="l2-stat-v ok">净胜 dr=2，线上保留</div></div>`;
+            elL2Caption.textContent = "退回 dr=1 + LMHead Pin1728 后，30L GDN 状态不再洗空片上 L2，Target LMHead (T=64) 稳回 223 µs，全链路吞吐优于 dr=2。";
+          }
+        }
+      }
+
+      btnCase27b.addEventListener("click", () => { l2Case = "27b"; renderL2(); });
+      btnCase35b.addEventListener("click", () => { l2Case = "35b"; renderL2(); });
+      sliderB.addEventListener("input", () => { l2Batch = Number(sliderB.value); renderL2(); });
+      btnBypassOff.addEventListener("click", () => { l2Bypass = false; renderL2(); });
+      btnBypassOn.addEventListener("click", () => { l2Bypass = true; renderL2(); });
+      btnDr2.addEventListener("click", () => { l2Dr = 2; renderL2(); });
+      btnDr1.addEventListener("click", () => { l2Dr = 1; renderL2(); });
+      renderL2();
+    })();
+  </script>
+</body>
+</html>
