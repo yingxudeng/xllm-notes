@@ -7,18 +7,22 @@
 ```
 xllm-notes/
 ├── index.html                     # 首页：关键词搜索 + 分区筛选 + 条目卡片
+├── feed.xml                       # Atom RSS 订阅源（由 scripts/gen_feed.py 生成）
 ├── README.md                      # 本文件
 ├── assets/
-│   ├── theme.css                  # 全站暖白书卷风样式（支持浅色/深色切换与打印排版）
-│   └── article.js                 # 零依赖交互底座（右侧滚动目录、代码复制、Tab、表格筛选、图表放大）
+│   ├── theme.css                  # 全站暖白书卷风样式（浅/深色切换、术语气泡、系列导航、打印排版）
+│   └── article.js                 # 零依赖交互底座（右侧目录高亮、# 锚点复制、代码复制、Tab、表格筛选、灯箱放大）
 ├── scripts/
+│   ├── gen_feed.py                # 从 index.html 自动生成 feed.xml
 │   └── pack_standalone.py         # 将任意单篇打包成 100% 自包含单文件 HTML
 ├── _template/
 │   ├── report.html                # 新文章起手模板
 │   └── STYLE_GUIDE.md             # 排版、组件与脱敏规范（给人与 AI 共用）
 ├── reports/                       # 一次性快照：特性设计、PR 评审
 │   └── <slug>/index.html
-└── notes/                         # 持续沉淀：原理、硬件踩坑、方法论
+├── notes/                         # 持续沉淀：原理、硬件踩坑、方法论
+│   └── <slug>/index.html
+└── tools/                         # 离线工程工具与一页排障速查卡
     └── <slug>/index.html
 ```
 
@@ -31,6 +35,7 @@ xllm-notes/
 |------|-----------|-----|
 | `reports/` | `<特性>-pr<编号>`，无 PR 就 `<特性>` | `qwen35-linear-prefix-cache-pr1839` |
 | `notes/` | `<主题>`，**不加**日期前缀 | `ascend-910a3-kernel-pitfalls` |
+| `tools/` | `<工具名>`，简洁名词短语 | `roofline-memory-calc` |
 
 - 每个条目是「一个目录 + `index.html`」，URL 干净不带 `.html`（`/notes/<slug>/`）。
 - 条目要配图片/附件时，直接丢进它自己的目录，不污染别人。

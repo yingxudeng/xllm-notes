@@ -1,0 +1,717 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ascend 910 A3 / CANN 9 排障速查卡 · xLLM Notes</title>
+  <link rel="stylesheet" href="../../assets/theme.css">
+  <style>
+    .page {
+      max-width: 1020px;
+    }
+
+    /* Compact hardware strip */
+    .hw-strip {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 8px;
+      margin: 18px 0 22px;
+    }
+
+    .hw-cell {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 9px 11px;
+    }
+
+    .hw-k {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .hw-v {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-top: 2px;
+    }
+
+    /* Search & filter bar */
+    .cheat-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 12px;
+      margin-bottom: 18px;
+      padding: 12px 14px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .cheat-controls .search-input {
+      flex: 1 1 260px;
+      margin: 0;
+    }
+
+    .cheat-meta-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-bottom: 12px;
+      font-family: var(--font-mono);
+    }
+
+    /* Cards grid */
+    .cheat-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 32px;
+    }
+
+    .cheat-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 15px 17px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      box-shadow: var(--shadow-sm);
+      break-inside: avoid;
+    }
+
+    .cheat-card[hidden] {
+      display: none !important;
+    }
+
+    .cheat-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .cheat-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink);
+      line-height: 1.35;
+      margin: 0;
+    }
+
+    .cheat-title code {
+      font-size: 0.92em;
+    }
+
+    .sev-pill {
+      flex-shrink: 0;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 650;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--surface-alt);
+      color: var(--muted);
+    }
+
+    .sev-pill.fatal { color: var(--danger); border-color: var(--danger-border); background: var(--danger-soft); }
+    .sev-pill.silent { color: var(--terra); border-color: var(--terra-border); background: var(--terra-soft); }
+    .sev-pill.perf { color: var(--accent); border-color: var(--accent-border); background: var(--accent-soft); }
+
+    .cheat-kv {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 13.5px;
+      line-height: 1.6;
+      color: var(--ink-soft);
+    }
+
+    .cheat-kv p {
+      margin: 0;
+    }
+
+    .cheat-kv strong {
+      color: var(--ink);
+    }
+
+    .cheat-card pre {
+      margin: 2px 0 0;
+      padding: 9px 11px;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .cheat-foot {
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .cheat-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .cheat-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      background: var(--surface-alt);
+      padding: 1px 6px;
+      border-radius: 4px;
+    }
+
+    /* Interactive pre-merge checklist */
+    .checklist-box {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 18px 20px;
+      margin: 20px 0 28px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .checklist-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .checklist-head h2 {
+      margin: 0;
+      padding: 0;
+      border: none;
+      font-size: 17px;
+    }
+
+    .check-list {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .check-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 9px 11px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      font-size: 13.5px;
+      line-height: 1.55;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+
+    .check-item input[type="checkbox"] {
+      margin-top: 4px;
+      width: 15px;
+      height: 15px;
+      accent-color: var(--ok);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .check-item.done {
+      border-color: var(--ok-border);
+      background: var(--ok-soft);
+      color: var(--muted);
+    }
+
+    .check-item.done strong {
+      text-decoration: line-through;
+    }
+
+    @media (max-width: 820px) {
+      .hw-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .cheat-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 520px) {
+      .hw-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    @media print {
+      .cheat-controls, .checklist-head button { display: none !important; }
+      .cheat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+      .cheat-card { box-shadow: none; padding: 10px 12px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-inner">
+      <span class="brand"><a href="../../">xLLM Notes</a></span>
+      <span class="crumb">/ tools / ascend-910a3-cheatsheet</span>
+    </div>
+  </div>
+
+  <div class="page">
+    <header>
+      <div class="eyebrow">Quick Reference · Ascend 910 A3 · CANN 9.0 / 9.1</div>
+      <h1>Ascend 910 A3 / CANN 9 排障速查卡</h1>
+      <p class="subtitle">
+        一页直查 CANN 9.0/9.1 真机高频错误码、静默死锁、精度翻车与性能反常。按 <code>/</code> 直接搜索错误码或关键字，点击分类标签过滤，支持打印导出 2 页桌面速查单。
+      </p>
+      <div class="meta">
+        <span class="tag accent">Cheatsheet</span>
+        <span class="tag">Ascend 910 A3</span>
+        <span class="tag">CANN 9.0 / 9.1</span>
+        <span class="tag">14 条实测记录</span>
+        <span class="tag">2026-12-19</span>
+      </div>
+    </header>
+
+    <!-- Hardware Baseline Strip -->
+    <div class="hw-strip" aria-label="Ascend 910 A3 单 Die 硬件速查">
+      <div class="hw-cell"><div class="hw-k">有效 HBM 带宽</div><div class="hw-v">~1.46 TB/s</div></div>
+      <div class="hw-cell"><div class="hw-k">BF16 Cube</div><div class="hw-v">376 TFLOPS</div></div>
+      <div class="hw-cell"><div class="hw-k">HBM 容量</div><div class="hw-v">64 GiB</div></div>
+      <div class="hw-cell"><div class="hw-k">L2 Cache</div><div class="hw-v">192 MiB</div></div>
+      <div class="hw-cell"><div class="hw-k">核心拓扑</div><div class="hw-v">24 AIC + 48 AIV</div></div>
+      <div class="hw-cell"><div class="hw-k">AIV I-Cache 线</div><div class="hw-v">.text &lt;= 16 KiB</div></div>
+    </div>
+
+    <!-- Search + Filter -->
+    <div class="cheat-controls">
+      <input
+        type="search"
+        id="cheat-search"
+        class="search-input"
+        placeholder="按 / 搜索：507028、507018、507035、FIXP、EZ1001、死锁、L2、NaN、I-Cache..."
+        aria-label="搜索排障条目"
+      >
+      <div class="filter-bar" style="margin:0;">
+        <button type="button" class="filter-pill active" data-cat="all">全部 (14)</button>
+        <button type="button" class="filter-pill" data-cat="errcode">驱动错误码 (5)</button>
+        <button type="button" class="filter-pill" data-cat="silent">静默死锁与精度 (5)</button>
+        <button type="button" class="filter-pill" data-cat="perf">缓存与性能退化 (4)</button>
+      </div>
+    </div>
+
+    <div class="cheat-meta-row">
+      <span id="cheat-count">显示 14 / 14 条</span>
+      <span>快捷键：/ 聚焦搜索 · Esc 清空</span>
+    </div>
+
+    <div class="cheat-grid" id="cheat-grid">
+      <!-- 1. 507028 -->
+      <article class="cheat-card" data-cat="errcode">
+        <div class="cheat-head">
+          <h3 class="cheat-title"><code>ErrCode=507028</code> [kernel duplicate] 静默全 0 输出</h3>
+          <span class="sev-pill fatal">驱动错误 · 全0</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>给公共辅助函数加 <code>__attribute__((noinline))</code> 试图压 <code>.text</code>，导致 multi-ELF fatbin 导出重复 <code>GLOBAL .vector</code> 符号。</p>
+          <p><strong>立刻修复：</strong>改回 <code>__aicore__ inline</code>；按调用点冷热用 <code>template&lt;bool UnrollHot&gt;</code> 分别展开或 <code>#pragma nounroll</code>。</p>
+        </div>
+        <pre><code class="language-bash"># 构建后检查 .so 重复全局符号（须为 0）
+nm -D --defined-only libyour_kernel.so | awk '{print $3}' | sort | uniq -d</code></pre>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">507028</span><span class="cheat-tag">noinline</span><span class="cheat-tag">fatbin</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#icache">详看案例 →</a>
+        </div>
+      </article>
+
+      <!-- 2. 507035 -->
+      <article class="cheat-card" data-cat="errcode">
+        <div class="cheat-head">
+          <h3 class="cheat-title"><code>ErrCode=507035</code> MTE DDR 地址越界</h3>
+          <span class="sev-pill fatal">驱动错误</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>对跨卡 IPC 导入的 SIO / HCCS 远程地址调用 <code>SetL2CacheHint(CACHE_MODE_DISABLE)</code>。</p>
+          <p><strong>立刻修复：</strong>仅允许对本地 HBM 大流式状态设 <code>CACHE_MODE_DISABLE</code>；远程 IPC 指针保持默认 L2 策略（也不要顺手关闭本地小 <code>residual</code> 缓冲，否则丢写合并反而变慢）。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">507035</span><span class="cheat-tag">IPC</span><span class="cheat-tag">L2Hint</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#l2">详看案例 →</a>
+        </div>
+      </article>
+
+      <!-- 3. 507018 Mc2AiCpu -->
+      <article class="cheat-card" data-cat="errcode">
+        <div class="cheat-head">
+          <h3 class="cheat-title"><code>ErrCode=507018</code> Mc2AiCpu 流上限 / AGMM</h3>
+          <span class="sev-pill fatal">驱动错误</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>① 单进程流数达到 <code>stream_id &gt;= 124</code>（开启 <code>presence_penalty=0.2</code> 时高频暴露）；② CANN 9.0 4-Die 下直接调用 <code>AGMM(aiv)</code>。</p>
+          <p><strong>立刻修复：</strong>削减冗余流并在 <code>init_model()</code> 阶段预热通信流；<code>presence_penalty=0.2</code> 列为必跑回归；4-Die 下用 <code>npu_all_gather_base_mm</code>（保 ND 权重）或自研 PeerNorm。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">507018</span><span class="cheat-tag">stream&gt;=124</span><span class="cheat-tag">Mc2AiCpu</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#numeric">详看表格 →</a>
+        </div>
+      </article>
+
+      <!-- 4. FIXP -->
+      <article class="cheat-card" data-cat="errcode">
+        <div class="cheat-head">
+          <h3 class="cheat-title"><code>FIXP</code> 硬件异常（Prefill 特定区间）</h3>
+          <span class="sev-pill fatal">硬件异常</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong><code>MMRS(NZ, aiv)</code> 算子在 <code>K = 4352</code> 且 token 长度 <code>T ∈ [1536, 2560]</code> 区间内触发 FIXP 异常。</p>
+          <p><strong>立刻修复：</strong>在 Prefill 动态 <code>SP + MMRS</code> 门控里硬排除 <code>[1536, 2560]</code> 区间（<code>[3072, 32768]</code> 4-Die 全扫正常）。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">FIXP</span><span class="cheat-tag">MMRS</span><span class="cheat-tag">K=4352</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#numeric">详看表格 →</a>
+        </div>
+      </article>
+
+      <!-- 5. EZ1001 -->
+      <article class="cheat-card" data-cat="errcode">
+        <div class="cheat-head">
+          <h3 class="cheat-title"><code>EZ1001</code> 4-Die <code>aclnnMatmulAllReduce</code> 失败</h3>
+          <span class="sev-pill fatal">算子报错</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>CANN 9.0.0 4-Die 拓扑下直接调用 <code>aclnnMatmulAllReduce</code>。</p>
+          <p><strong>立刻修复：</strong>改走 <code>npu_all_gather_base_mm</code>（权重保持 ND，勿盲转 NZ）或基于独立 notify 槽位的自研 PeerNorm 融合通信。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">EZ1001</span><span class="cheat-tag">MatmulAllReduce</span><span class="cheat-tag">4-Die</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#numeric">详看表格 →</a>
+        </div>
+      </article>
+
+      <!-- 6. aclrtNotify deadlock -->
+      <article class="cheat-card" data-cat="silent">
+        <div class="cheat-head">
+          <h3 class="cheat-title"><code>aclrtNotify</code> 1-bit 闩锁吞信号静默死锁</h3>
+          <span class="sev-pill silent">静默死锁 · 0报错</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>相邻阶段或同一归约前后复用同一个 notify 槽位。快卡连写两次 <code>Record</code> 合并为 1 次信号；且 A3 硬件<strong>忽略 <code>timeout_ms</code></strong>，导致双卡永久挂起、<code>plog</code> 0 报错。</p>
+          <p><strong>立刻修复：</strong>每个屏障严格分配独立互斥 <code>READY</code> / <code>DONE</code> 槽位；4-Die 层次化通信里把 <code>isr</code> 放在 4-rank barrier 后。修改后必跑 &gt;= 5,000 轮双/四卡屏障压力测试。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">aclrtNotify</span><span class="cheat-tag">1-bit</span><span class="cheat-tag">timeout_ms</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#notify">看交互演示 →</a>
+        </div>
+      </article>
+
+      <!-- 7. set_mask_norm -->
+      <article class="cheat-card" data-cat="silent">
+        <div class="cheat-head">
+          <h3 class="cheat-title">开 <code>--cce-auto-sync=off</code> 后静默算错</h3>
+          <span class="sev-pill silent">静默精度错</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>核函数关闭自动同步优化后，入口漏调 <code>set_mask_norm()</code>，继承了上游核残留的脏 vector mask 寄存器状态（单独跑单测往往正常，整模型串联才翻车）。</p>
+          <p><strong>立刻修复：</strong>所有手写 AIV 核入口首行强制调用 <code>set_mask_norm();</code>。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">set_mask_norm</span><span class="cheat-tag">auto-sync</span><span class="cheat-tag">AIV</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#numeric">详看表格 →</a>
+        </div>
+      </article>
+
+      <!-- 8. diff=2.9 pipeline race -->
+      <article class="cheat-card" data-cat="silent">
+        <div class="cheat-head">
+          <h3 class="cheat-title">偶发 <code>diff = 2.9</code> 非确定性跳变</h3>
+          <span class="sev-pill silent">静默竞态</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>手写 ping-pong 流水线（如 <code>B=1</code> 特化分支）漏配 <code>PIPE_MTE1 ↔ MTE2</code> 同步，或消费 tile 缺反向背压，下一块数据提前覆盖尚未算完的缓冲。</p>
+          <p><strong>立刻修复：</strong>删除脆弱的 <code>B=1</code> 特化路径，统一走带完整双向 event 反压的 <code>varlen</code> 主路径；用 500+ 轮交错形状验证确定性。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">PIPE_MTE1/2</span><span class="cheat-tag">ping-pong</span><span class="cheat-tag">race</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#numeric">详看表格 →</a>
+        </div>
+      </article>
+
+      <!-- 9. FP16 Neumann NaN -->
+      <article class="cheat-card" data-cat="silent">
+        <div class="cheat-head">
+          <h3 class="cheat-title"><code>randn</code> 单测全过，真实权重出 <code>NaN</code></h3>
+          <span class="sev-pill silent">数值溢出</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>GDN Prefill 块内三角求逆用 FP16 Neumann 展开。随机正态 key 近似正交测不出问题；真实长记忆头（<code>A_log ≈ -5.56</code>，相邻 key 相关度 <code>0.7–0.9</code>）会让 <code>N^8 &gt; 65504</code> 直接溢出成 <code>NaN</code>。</p>
+          <p><strong>立刻修复：</strong>改用 48-AIV 精确 FP32 右看前代 + 24-AIC Schur 补；必把 <code>rho = 0.99..1.0</code> 强相关合成输入加入精度单测。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">NaN</span><span class="cheat-tag">FP16</span><span class="cheat-tag">rho=0.99</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#numeric">详看案例 →</a>
+        </div>
+      </article>
+
+      <!-- 10. 4-byte poison -->
+      <article class="cheat-card" data-cat="silent">
+        <div class="cheat-head">
+          <h3 class="cheat-title">全 0 缓冲单测通过，服务复用 workspace 偶发 NaN</h3>
+          <span class="sev-pill silent">未初始化尾行</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong><code>torch.zeros</code> 掩盖了核函数漏写 padding 尾行或未清零累加器；线上复用内存含 <code>0x7f / 0xff</code> 字节，解释成 BF16/FP16 后立刻传染 NaN。</p>
+          <p><strong>立刻修复：</strong>固定跑四字节模式投毒（<code>0x00 / 0x55 / 0x7f / 0xff</code>）并断言四次输出 <code>torch.equal</code> 逐位一致。</p>
+        </div>
+        <pre><code class="language-python">for b in (0x00, 0x55, 0x7F, 0xFF):
+    out.view(torch.uint8).fill_(b); ws.fill_(b)
+    kernel(x, out, ws)
+    assert torch.isfinite(out).all()</code></pre>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">poison</span><span class="cheat-tag">workspace</span><span class="cheat-tag">det_diff=0</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#numeric">看完整代码 →</a>
+        </div>
+      </article>
+
+      <!-- 11. 192 MiB L2 eviction -->
+      <article class="cheat-card" data-cat="perf">
+        <div class="cheat-head">
+          <h3 class="cheat-title">微基准大胜，整模型反而慢：<code>192 MiB</code> L2 脏驱逐</h3>
+          <span class="sev-pill perf">L2 缓存反转</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>流式状态（如 27B 48L GDN @ B=14 的 <code>528 MiB</code>，或 35B 30L 的 <code>240 MiB</code>）走 L2 NORMAL，把后续层权重或常驻 <code>lm_head</code> 洗出 <code>192 MiB</code> L2（实测反伤 LMHead <code>+86..+142 µs/step</code>）。</p>
+          <p><strong>立刻修复：</strong>按 <code>192 MiB</code> 交叉点门控 <code>CACHE_MODE_DISABLE</code>；微基准迭代间必须穿插 <code>85–320 MiB</code> 真实权重冲刷 L2。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">192 MiB L2</span><span class="cheat-tag">冷 HBM</span><span class="cheat-tag">dr=2</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#l2">看 L2 模拟 →</a>
+        </div>
+      </article>
+
+      <!-- 12. 16 KiB I-Cache -->
+      <article class="cheat-card" data-cat="perf">
+        <div class="cheat-head">
+          <h3 class="cheat-title">AIV 核无故掉速：撞破 <code>16 KiB</code> I-Cache 悬崖</h3>
+          <span class="sev-pill perf">I-Cache 溢出</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>模板全展开或协同尾拆分让 AIV <code>.text</code> 超过 <code>16.00 KiB</code>；或者一刀切 <code>#pragma nounroll</code> 误伤热路径（实测曾让 V4 AIV 平白慢 <code>+0.88 ms</code>）。</p>
+          <p><strong>立刻修复：</strong>按冷热路径模板化控制展开，构建后强制审计所有 <code>.so</code> 的 AIV <code>.text &lt;= 16.00 KiB</code>。</p>
+        </div>
+        <pre><code class="language-bash"># 审计算子 .so 内各段体积（关注 .vector / AIV .text <= 16384 B）
+readelf -S -W libyour_kernel.so | grep -E "text|vector"</code></pre>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">16 KiB</span><span class="cheat-tag">I-Cache</span><span class="cheat-tag">nounroll</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#icache">看体积对照 →</a>
+        </div>
+      </article>
+
+      <!-- 13. Single-Die vs 4-Die -->
+      <article class="cheat-card" data-cat="perf">
+        <div class="cheat-head">
+          <h3 class="cheat-title">单 Die 64L 全胜，上 4-Die HCCS 全线倒退</h3>
+          <span class="sev-pill perf">并发重叠破坏</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>把 <code>AIC_ONLY</code> 算子改成占满 48 AIV 的 <code>MIX_AIC_1_2</code> 核（如 <code>MegaMLP-IPC</code>、小批 <code>MegaGDN</code>），堵死了跨算子 <code>PeerNorm (AIV) ↔ Matmul (AIC)</code> 重叠，叠加 FFTS+ 发射税。</p>
+          <p><strong>立刻修复：</strong>单 Die 只做正确性与粗筛；凡涉 IPC 或 <code>MIX_AIC_1_2</code> 必须以真实 4-Die HCCS 消融定默认阈值（如 <code>MegaGDN MIN_BATCH=13</code>）。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">4-Die</span><span class="cheat-tag">MIX_AIC_1_2</span><span class="cheat-tag">PeerNorm</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#multi-die">看实测表 →</a>
+        </div>
+      </article>
+
+      <!-- 14. Cold-start buckets & Eager Triton -->
+      <article class="cheat-card" data-cat="perf">
+        <div class="cheat-head">
+          <h3 class="cheat-title">服务冷启暴涨（463s）或 Eager 小形状 Triton 反慢</h3>
+          <span class="sev-pill perf">图捕获 / 发射开销</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>① <code>--graph_capture_sizes</code> 铺 36 个稠密桶触发大量静态核编译；② Triton 核在 Eager 小形状下发射税盖过计算收益，或动态步长缺 <code>do_not_specialize</code> 导致变长重编。</p>
+          <p><strong>立刻修复：</strong>改为“热区稠密 + 外区稀疏”31 桶（冷启 <code>463s → 251–260s</code>）；Eager + NPUGraph 双模式扫形状，任何 <code>&lt; 1.00×</code> 档收紧 <code>in_acl_graph()</code> 或 <code>numel</code> 门控。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">graph_capture</span><span class="cheat-tag">Triton</span><span class="cheat-tag">Eager</span></div>
+          <a href="../../notes/ascend-910a3-kernel-pitfalls/#numeric">详看门控 →</a>
+        </div>
+      </article>
+    </div>
+
+    <div class="empty-search" id="cheat-empty" hidden>
+      没有匹配当前关键字或分类的排障条目。
+    </div>
+
+    <!-- Interactive Pre-Merge Checklist -->
+    <section class="checklist-box" aria-label="上线前自检清单">
+      <div class="checklist-head">
+        <h2>新核上线前 6 项硬核自检（勾选自动存本地）</h2>
+        <button type="button" class="demo-btn" id="btn-reset-checks">清空勾选</button>
+      </div>
+      <ul class="check-list" id="premerge-checklist">
+        <li>
+          <label class="check-item">
+            <input type="checkbox" data-cid="c1">
+            <span><strong>四字节模式 Workspace 投毒：</strong>用 <code>0x00 / 0x55 / 0x7f / 0xff</code> 填满 output 与 workspace，确认 0 NaN 且 <code>det_diff == 0.0</code>（纯搬运/重排/Greedy 核坚持 <code>torch.equal</code>）。</span>
+          </label>
+        </li>
+        <li>
+          <label class="check-item">
+            <input type="checkbox" data-cid="c2">
+            <span><strong>强相关数值压力测试：</strong>涉及矩阵求逆、累加或低精度规约时，除 <code>randn</code> 外必跑 <code>rho = 0.99..1.0</code> 强相关合成输入与真实权重抽检。</span>
+          </label>
+        </li>
+        <li>
+          <label class="check-item">
+            <input type="checkbox" data-cid="c3">
+            <span><strong>ELF AIV <code>.text &lt;= 16.00 KiB</code> &amp; 0 重复符号：</strong>检查产出的 <code>.so</code> 不含重复 <code>GLOBAL .vector</code> 符号（防 <code>507028</code> 全 0）且不触碰 16 KiB I-Cache 悬崖。</span>
+          </label>
+        </li>
+        <li>
+          <label class="check-item">
+            <input type="checkbox" data-cid="c4">
+            <span><strong>冷 HBM + 真实 4-Die HCCS 消融：</strong>微基准迭代间穿插 <code>85–320 MiB</code> 权重冲刷 L2；涉及 IPC 或 <code>MIX_AIC_1_2</code> 必须以真实 4-Die 全链路决定默认开关。</span>
+          </label>
+        </li>
+        <li>
+          <label class="check-item">
+            <input type="checkbox" data-cid="c5">
+            <span><strong>跨卡 Notify 5,000 轮屏障压测 + <code>presence_penalty=0.2</code>：</strong>确认相邻阶段无 notify 槽位复用，且流数不触碰 <code>stream_id &gt;= 124</code>（<code>507018</code>）。</span>
+          </label>
+        </li>
+        <li>
+          <label class="check-item">
+            <input type="checkbox" data-cid="c6">
+            <span><strong>预留 <code>XLLM_ENABLE_*=0</code> 零重编逃生开关：</strong>任何新默认路径都支持环境变量一键回退到基线实现。</span>
+          </label>
+        </li>
+      </ul>
+    </section>
+
+    <div class="series-nav">
+      <div class="series-nav-title">深度原理与配套工具</div>
+      <div class="series-grid">
+        <a class="series-link" href="../../notes/ascend-910a3-kernel-pitfalls/">
+          <span class="series-role">完整踩坑笔记</span>
+          <span class="series-name">Ascend 910 A3 算子调优踩坑与证伪笔记</span>
+          <span class="series-hint">包含 1-bit 死锁步进演示、L2 模拟器与 10 项已证伪清单</span>
+        </a>
+        <a class="series-link" href="../roofline-memory-calc/">
+          <span class="series-role">实用工具</span>
+          <span class="series-name">LLM 混合模型显存与 Roofline 估算器</span>
+          <span class="series-hint">交互算单卡 HBM、192 MiB L2 交叉点与 Decode 理论下界</span>
+        </a>
+        <a class="series-link" href="../../notes/xllm-execution-pipeline/">
+          <span class="series-role">运行时主干</span>
+          <span class="series-name">xLLM NPU 推理执行主干</span>
+          <span class="series-hint">Eager / ACL Graph / MTP 交互视图与 stream 同步模型</span>
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <script defer src="../../assets/article.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      const searchInput = document.getElementById("cheat-search");
+      const pills = Array.from(document.querySelectorAll("[data-cat].filter-pill"));
+      const cards = Array.from(document.querySelectorAll("#cheat-grid .cheat-card"));
+      const countEl = document.getElementById("cheat-count");
+      const emptyEl = document.getElementById("cheat-empty");
+      let activeCat = "all";
+
+      function applyFilter() {
+        const q = (searchInput.value || "").trim().toLowerCase();
+        let shown = 0;
+        cards.forEach((card) => {
+          const catOk = activeCat === "all" || card.dataset.cat === activeCat;
+          const textOk = !q || (card.textContent || "").toLowerCase().includes(q);
+          const vis = catOk && textOk;
+          card.hidden = !vis;
+          if (vis) shown++;
+        });
+        countEl.textContent = `显示 ${shown} / ${cards.length} 条`;
+        emptyEl.hidden = shown > 0;
+      }
+
+      searchInput.addEventListener("input", applyFilter);
+      pills.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          activeCat = btn.dataset.cat || "all";
+          pills.forEach((p) => p.classList.toggle("active", p === btn));
+          applyFilter();
+        });
+      });
+
+      // Keyboard shortcuts: '/' focuses search, 'Escape' clears
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "/" && document.activeElement !== searchInput && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+          e.preventDefault();
+          searchInput.focus();
+          searchInput.select();
+        } else if (e.key === "Escape" && document.activeElement === searchInput) {
+          searchInput.value = "";
+          applyFilter();
+          searchInput.blur();
+        }
+      });
+
+      // Persistent Pre-Merge Checklist
+      const STORAGE_KEY = "xllm-notes-a3-checklist-v1";
+      const boxes = Array.from(document.querySelectorAll("#premerge-checklist input[type='checkbox']"));
+
+      function loadChecks() {
+        try {
+          const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+          boxes.forEach((cb) => {
+            cb.checked = !!saved[cb.dataset.cid];
+            cb.closest(".check-item").classList.toggle("done", cb.checked);
+          });
+        } catch (err) {
+          /* ignore storage errors */
+        }
+      }
+
+      function saveChecks() {
+        try {
+          const data = {};
+          boxes.forEach((cb) => { data[cb.dataset.cid] = cb.checked; });
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        } catch (err) {
+          /* ignore storage errors */
+        }
+      }
+
+      boxes.forEach((cb) => {
+        cb.addEventListener("change", () => {
+          cb.closest(".check-item").classList.toggle("done", cb.checked);
+          saveChecks();
+        });
+      });
+
+      document.getElementById("btn-reset-checks").addEventListener("click", () => {
+        boxes.forEach((cb) => {
+          cb.checked = false;
+          cb.closest(".check-item").classList.remove("done");
+        });
+        saveChecks();
+      });
+
+      loadChecks();
+    })();
+  </script>
+</body>
+</html>

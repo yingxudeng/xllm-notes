@@ -295,7 +295,7 @@
       <section id="baseline">
         <h2>1. 硬件参数与适用范围</h2>
         <p>
-          下面所有现象都来自 Ascend 910_9382 A3 单卡/多卡真机，配套 CANN <code>9.0.0</code> 与 <code>9.1.0</code>。如果换到下一代芯片或 CANN 大版本，部分错误码和缓存阈值可能会变，但“热 L2 骗局”、“单卡测不出跨卡重叠冲突”、“随机正态单测盖不住强相关溢出”这几类排障规律基本通用。
+          下面所有现象都来自 Ascend 910_9382 A3 单卡/多卡真机，配套 CANN <code>9.0.0</code> 与 <code>9.1.0</code>。如果换到下一代芯片或 CANN 大版本，部分错误码和缓存阈值可能会变，但“热 L2 骗局”、“单卡测不出跨卡重叠冲突”、“随机正态单测盖不住强相关溢出”这几类排障规律基本通用。如果线上急查错误码或算单卡显存 / L2 交叉点，可直接开配套的 <a href="../../tools/ascend-910a3-cheatsheet/">A3 / CANN 9 一页排障速查卡</a> 或 <a href="../../tools/roofline-memory-calc/">混合模型显存与 Roofline 估算器</a>。
         </p>
         <div class="table-wrap">
           <table>
@@ -323,8 +323,8 @@
                 <td>超过 192 MiB 的流式状态访问不绕过 L2 会把后续层权重顶出去</td>
               </tr>
               <tr>
-                <td>核拓扑 / AIV I-Cache</td>
-                <td><code>24 AIC + 48 AIV</code>，AIV <code>.text &lt;= 16 KiB</code></td>
+                <td>核拓扑 / <span class="term" data-tip="AI Vector Core：负责逐元素、归约、激活与数据重排的向量核">AIV</span> I-Cache</td>
+                <td><code>24 <span class="term" data-tip="AI Cube Core：负责矩阵乘加的张量核">AIC</span> + 48 AIV</code>，AIV <code>.text &lt;= 16 KiB</code></td>
                 <td>持久化向量核按 48 核设网格；AIV 代码段超过 16 KiB 容易出现明显掉速</td>
               </tr>
             </tbody>
@@ -388,7 +388,7 @@
         </div>
 
         <p>
-          类似的时序坑在 4 卡层次化通信（<code>PrefillTp4PeerNorm Hier2</code>，提交 <code>54994d904</code>）里又冒过一次：SIO 直连的快卡对提前触发了 <code>in-slot read-done (isr)</code>，把 <code>notify[2+slot]</code> 覆写在了较慢的 HCCS 对端消费之前。把 <code>isr</code> 严格挪到 Stage-2 4-rank barrier（<code>sbl</code>）和 <code>hier2_norm</code> 之后才彻底消掉，且不增加额外 notify 槽位和延迟。
+          类似的时序坑在 4 卡层次化通信（<code>PrefillTp4PeerNorm Hier2</code>，提交 <code>54994d904</code>）里又冒过一次：<span class="term" data-tip="片内双 Die 间直连高速互联，延迟远低于跨芯片 HCCS">SIO</span> 直连的快卡对提前触发了 <code>in-slot read-done (isr)</code>，把 <code>notify[2+slot]</code> 覆写在了较慢的 <span class="term" data-tip="Huawei Cache Coherence System：昇腾跨芯片高速互联总线">HCCS</span> 对端消费之前。把 <code>isr</code> 严格挪到 Stage-2 4-rank barrier（<code>sbl</code>）和 <code>hier2_norm</code> 之后才彻底消掉，且不增加额外 notify 槽位和延迟。
         </p>
 
         <div class="tabs">
@@ -851,6 +851,27 @@ for o in outputs[1:]:
           <strong>复查条件：</strong>以上证伪结论绑定当前 A3 硬件（192 MiB L2、16 KiB AIV I-Cache）和 CANN 9.0 / 9.1 编译器；MTP4 的结论绑定当前 35B 模型的草稿接受率。如果以后换了新卡、新版 CANN 或重新训过更高接受率的 MTP 头，可以挑对应条目重测，但仍需过冷 HBM 和真机多卡对照。
         </div>
       </section>
+
+      <div class="series-nav">
+        <div class="series-nav-title">延伸阅读 · 执行主干与算子架构</div>
+        <div class="series-grid">
+          <a class="series-link" href="../xllm-execution-pipeline/">
+            <span class="series-role">运行时背景</span>
+            <span class="series-name">xLLM NPU 推理执行主干</span>
+            <span class="series-hint">ACL Graph capture/replay、stream 同步与 MTP 投机分支</span>
+          </a>
+          <a class="series-link" href="../../reports/glm53-replayssm-ring-design/">
+            <span class="series-role">算子设计对比</span>
+            <span class="series-name">GLM-5.3 ReplaySSM 窗口与 Ring Buffer 架构对比</span>
+            <span class="series-hint">xLLM vs SGLang vs vLLM 投机验证状态提交与融合写入</span>
+          </a>
+          <a class="series-link" href="../linear-state-prefix-cache-internals/">
+            <span class="series-role">状态缓存</span>
+            <span class="series-name">Linear-State Prefix Cache 内部机制</span>
+            <span class="series-hint">GDN recurrent state 为什么不可共享，save/restore 如何工作</span>
+          </a>
+        </div>
+      </div>
     </main>
   </div>
 

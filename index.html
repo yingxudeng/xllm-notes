@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>xLLM Notes · 工程知识库</title>
+  <link rel="alternate" type="application/atom+xml" title="xLLM Notes" href="feed.xml">
   <link rel="stylesheet" href="assets/theme.css">
 </head>
 <body class="home">
@@ -11,6 +12,7 @@
     <div class="topbar-inner">
       <span class="brand"><a href="./">xLLM Notes</a></span>
       <span class="crumb">/ index</span>
+      <a class="topbar-rss" href="feed.xml" title="Atom RSS 订阅">RSS</a>
     </div>
   </div>
 
@@ -30,9 +32,10 @@
           aria-label="过滤文章"
         >
         <div class="filter-bar" style="margin:0;">
-          <button type="button" class="filter-pill active" data-sec-filter="all">全部 (8)</button>
-          <button type="button" class="filter-pill" data-sec-filter="reports">设计报告 (3)</button>
+          <button type="button" class="filter-pill active" data-sec-filter="all">全部 (10)</button>
           <button type="button" class="filter-pill" data-sec-filter="notes">知识沉淀 (5)</button>
+          <button type="button" class="filter-pill" data-sec-filter="reports">设计报告 (3)</button>
+          <button type="button" class="filter-pill" data-sec-filter="tools">实用工具 (2)</button>
         </div>
       </div>
     </header>
@@ -57,21 +60,22 @@
         <a class="card" href="notes/linear-state-prefix-cache-hot-branch/">
           <div class="card-title">Linear-State 非 Chunk 热分支与尾块缓存</div>
           <p class="card-desc">
-            记录 block-aligned 热分支准入、尾部 checkpoint、D 节点 block-size hash 约束，以及完整 GLM-5.3-Flash CANN9 端到端命中证据。
+            block-aligned 两次观察准入与尾块保存（附 A→B→C 步进演示）、D 节点 block-size hash 域约束、Flat → 64-Shard → 压缩 Radix 演进，以及缓存 reset 时的 generation 失效代号机制。
           </p>
           <div class="card-meta">
-            <span class="badge">Note</span>
-            <span class="badge">E2E Evidence</span>
-            <span class="badge date">2026-10-02</span>
+            <span class="badge interactive">交互演示</span>
+            <span class="badge">Prefix Cache</span>
+            <span class="badge">Radix</span>
+            <span class="badge date">2026-10-28</span>
           </div>
         </a>
         <a class="card" href="notes/xllm-execution-pipeline/">
           <div class="card-title">xLLM NPU 推理执行主干</div>
           <p class="card-desc">
-            一次 forward 从调度到采样穿过的四段流水线：step → prepare → forward → sample，外加 MTP 投机分支与 ACL Graph 的 capture/replay。
+            一次 forward 从调度到采样穿过的四段流水线：step → prepare → forward → sample（附 Eager / ACL Graph / MTP 交互图），外加 stream 同步模型。
           </p>
           <div class="card-meta">
-            <span class="badge">Note</span>
+            <span class="badge interactive">交互演示</span>
             <span class="badge">Runtime</span>
             <span class="badge date">2026-07-08</span>
           </div>
@@ -79,10 +83,10 @@
         <a class="card" href="notes/kv-cache-block-management/">
           <div class="card-title">KV Cache Block 管理架构</div>
           <p class="card-desc">
-            从 BlockManagerPool 到 Block 句柄的分层地图：谁分配物理 block、谁只是引用计数句柄、prefix cache / composite / hierarchy / linear-state slot 各自的职责。
+            从 BlockManagerPool 到 Block 句柄的分层地图（附 8 槽位 ref_count 生命周期模拟器）：区分 deallocate 与 free，拆解 prefix cache / composite / hierarchy 与 linear-state slot。
           </p>
           <div class="card-meta">
-            <span class="badge">Note</span>
+            <span class="badge interactive">交互演示</span>
             <span class="badge">Memory</span>
             <span class="badge date">2026-07-08</span>
           </div>
@@ -90,10 +94,10 @@
         <a class="card" href="notes/linear-state-prefix-cache-internals/">
           <div class="card-title">Linear-State Prefix Cache 内部机制</div>
           <p class="card-desc">
-            GDN recurrent state 无法零拷贝共享：save 走 scheduler 零拷贝换手（promotion），restore 走 worker 侧真拷贝，加上四字段 scheduler↔worker 契约的字段必要性论证。
+            GDN recurrent state 无法零拷贝共享：save 走 scheduler 零拷贝换手（promotion），restore 走 worker 侧真拷贝，附四字段 scheduler↔worker 契约全流程交互追踪器。
           </p>
           <div class="card-meta">
-            <span class="badge">Note</span>
+            <span class="badge interactive">交互演示</span>
             <span class="badge">Linear State</span>
             <span class="badge date">2026-07-08</span>
           </div>
@@ -118,25 +122,58 @@
           </div>
         </a>
         <a class="card" href="reports/glm53-replayssm-ring-design/">
-          <div class="card-title">GLM5.3 ReplaySSM Ring Buffer 设计审查</div>
+          <div class="card-title">GLM-5.3 ReplaySSM 窗口与 Ring Buffer 架构对比</div>
           <p class="card-desc">
-            对比 SGLang KDA MTP、vLLM ReplaySSM 和 vLLM-Ascend NPU 适配，明确 xLLM 当前是 4 行窗口暂存，并规划 transactional ring 与 fused recurrent write。
+            源码级对比 xLLM、SGLang KDA MTP、vLLM ReplaySSM 与 vLLM-Ascend，附 4 行事务窗口 vs 16 行循环 Ring 交互对比，阐明投机验证下的事务边界与融合写入路线。
           </p>
           <div class="card-meta">
-            <span class="badge pr">Design Review</span>
-            <span class="badge">GLM5.3 Flash</span>
-            <span class="badge date">2026-10-03</span>
+            <span class="badge interactive">交互演示</span>
+            <span class="badge pr">Design Study</span>
+            <span class="badge">GLM-5.3</span>
+            <span class="badge date">2026-10-05</span>
           </div>
         </a>
         <a class="card" href="reports/qwen35-linear-prefix-cache-pr1839/">
-          <div class="card-title">Qwen3.5 Linear-State Prefix Cache</div>
+          <div class="card-title">Qwen3.5 Linear-State Prefix Cache（早期设计快照）</div>
           <p class="card-desc">
-            为 GDN linear-attention 模型引入 recurrent state 的前缀缓存：checkpoint 索引、chunk-strided 独立 hash 域、跨 leaf 复用与 worker 侧 restore。
+            PR #1839 初版设计归档：GDN checkpoint 索引、chunk-strided hash 域、跨 leaf 复用编排与 worker restore 离线架构/时序图（后续演进见热分支笔记）。
           </p>
           <div class="card-meta">
             <span class="badge pr">PR #1839</span>
-            <span class="badge">Feature Design</span>
+            <span class="badge">归档快照</span>
             <span class="badge date">2026-07-08</span>
+          </div>
+        </a>
+      </div>
+    </div>
+
+    <!-- ============ 实用工具 / 速查卡 ============ -->
+    <div class="home-group" data-group="tools">
+      <h2>实用工具 &amp; 速查卡 <span class="count">tools/</span></h2>
+      <p class="section-note">全离线交互式工程工具与一页排障参考，不绑定单次 PR，适合随手开着对账。</p>
+      <div class="cards">
+        <a class="card" href="tools/roofline-memory-calc/">
+          <div class="card-title">LLM 混合模型显存与 Roofline 估算器</div>
+          <p class="card-desc">
+            支持 Qwen3.5-27B / 35B-A3B / Dense-32B 与自定义模型、Ascend 910 A3 / H100 / H20 / B200；实时计算单卡 HBM 拆分、192 MiB L2 脏驱逐交叉点、Decode 理论下界与动态 Roofline 曲线。
+          </p>
+          <div class="card-meta">
+            <span class="badge interactive">交互计算器</span>
+            <span class="badge">Roofline</span>
+            <span class="badge">HBM &amp; L2</span>
+            <span class="badge date">2026-12-19</span>
+          </div>
+        </a>
+        <a class="card" href="tools/ascend-910a3-cheatsheet/">
+          <div class="card-title">Ascend 910 A3 / CANN 9 排障速查卡</div>
+          <p class="card-desc">
+            一页直查 14 条真机高频故障（507028、507035、507018、FIXP、EZ1001、aclrtNotify 1-bit 死锁、192 MiB L2 与 16 KiB I-Cache），按 / 秒搜，附可持久化 6 项上线前自检清单。
+          </p>
+          <div class="card-meta">
+            <span class="badge interactive">交互速查</span>
+            <span class="badge">Ascend 910 A3</span>
+            <span class="badge">CANN 9</span>
+            <span class="badge date">2026-12-19</span>
           </div>
         </a>
       </div>
@@ -147,7 +184,7 @@
     </div>
 
     <footer>
-      新增条目：在 <code>notes/</code> 或 <code>reports/</code> 下建目录放 <code>index.html</code>（引入 <code>../../assets/theme.css</code> 与 <code>../../assets/article.js</code>，规范见 <code>_template/STYLE_GUIDE.md</code>），再在本页对应分区补一张 card。需要单独发给别人离线打开时，可运行 <code>python3 scripts/pack_standalone.py &lt;path&gt;</code> 打包成单文件。
+      新增条目：在 <code>notes/</code>、<code>reports/</code> 或 <code>tools/</code> 下建目录放 <code>index.html</code>（引入 <code>../../assets/theme.css</code> 与 <code>../../assets/article.js</code>，规范见 <code>_template/STYLE_GUIDE.md</code>），再在本页对应分区补一张 card 并跑 <code>python3 scripts/gen_feed.py</code> 更新 RSS。需要单独发给别人离线打开时，可运行 <code>python3 scripts/pack_standalone.py &lt;path&gt;</code> 打包成单文件。
     </footer>
   </div>
 

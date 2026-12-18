@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>xLLM Notes</title>
+  <subtitle>围绕 xLLM 推理框架的特性设计报告、PR 评审与底层算子/运行时沉淀</subtitle>
+  <link href="https://yingxudeng.github.io/xllm-notes/feed.xml" rel="self" type="application/atom+xml"/>
+  <link href="https://yingxudeng.github.io/xllm-notes/" rel="alternate" type="text/html"/>
+  <id>https://yingxudeng.github.io/xllm-notes/</id>
+  <updated>2026-12-19T00:00:00Z</updated>
+  <author><name>Yingxu Deng</name></author>
+  <entry>
+    <title>LLM 混合模型显存与 Roofline 估算器</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/tools/roofline-memory-calc/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/tools/roofline-memory-calc/</id>
+    <updated>2026-12-19T00:00:00Z</updated>
+    <summary>支持 Qwen3.5-27B / 35B-A3B / Dense-32B 与自定义模型、Ascend 910 A3 / H100 / H20 / B200；实时计算单卡 HBM 拆分、192 MiB L2 脏驱逐交叉点、Decode 理论下界与动态 Roofline 曲线。</summary>
+  </entry>
+  <entry>
+    <title>Ascend 910 A3 / CANN 9 排障速查卡</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/tools/ascend-910a3-cheatsheet/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/tools/ascend-910a3-cheatsheet/</id>
+    <updated>2026-12-19T00:00:00Z</updated>
+    <summary>一页直查 14 条真机高频故障（507028、507035、507018、FIXP、EZ1001、aclrtNotify 1-bit 死锁、192 MiB L2 与 16 KiB I-Cache），按 / 秒搜，附可持久化 6 项上线前自检清单。</summary>
+  </entry>
+  <entry>
+    <title>Ascend 910 A3 算子调优踩坑与证伪笔记</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/notes/ascend-910a3-kernel-pitfalls/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/notes/ascend-910a3-kernel-pitfalls/</id>
+    <updated>2026-12-18T00:00:00Z</updated>
+    <summary>CANN 9.0/9.1 真机调优踩坑实录：aclrtNotify 1-bit 静默死锁步进演示、192 MiB L2 脏驱逐模拟、单卡微基准误判 4-Die HCCS、16 KiB AIV I-Cache 与 507028，以及可筛选的 10 项已证伪方向清单。</summary>
+  </entry>
+  <entry>
+    <title>LINEAR 热点前缀缓存：当前 PR 图解</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/reports/linear-prefix-cache-pr-walkthrough/index.html" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/reports/linear-prefix-cache-pr-walkthrough/index.html</id>
+    <updated>2026-10-28T00:00:00Z</updated>
+    <summary>相较 xllm_ai_xllm/main 的改动、调用链与类关系；9 张可放大图解、内嵌源码定位，以及 DP 计划校验和两个 reset 的必要性分析。无需联网，直接打开可读。</summary>
+  </entry>
+  <entry>
+    <title>Linear-State 非 Chunk 热分支与尾块缓存</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/notes/linear-state-prefix-cache-hot-branch/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/notes/linear-state-prefix-cache-hot-branch/</id>
+    <updated>2026-10-28T00:00:00Z</updated>
+    <summary>block-aligned 两次观察准入与尾块保存（附 A→B→C 步进演示）、D 节点 block-size hash 域约束、Flat → 64-Shard → 压缩 Radix 演进，以及缓存 reset 时的 generation 失效代号机制。</summary>
+  </entry>
+  <entry>
+    <title>GLM-5.3 ReplaySSM 窗口与 Ring Buffer 架构对比</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/reports/glm53-replayssm-ring-design/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/reports/glm53-replayssm-ring-design/</id>
+    <updated>2026-10-05T00:00:00Z</updated>
+    <summary>源码级对比 xLLM、SGLang KDA MTP、vLLM ReplaySSM 与 vLLM-Ascend，附 4 行事务窗口 vs 16 行循环 Ring 交互对比，阐明投机验证下的事务边界与融合写入路线。</summary>
+  </entry>
+  <entry>
+    <title>Qwen3.5 Linear-State Prefix Cache（早期设计快照）</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/reports/qwen35-linear-prefix-cache-pr1839/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/reports/qwen35-linear-prefix-cache-pr1839/</id>
+    <updated>2026-07-08T00:00:00Z</updated>
+    <summary>PR #1839 初版设计归档：GDN checkpoint 索引、chunk-strided hash 域、跨 leaf 复用编排与 worker restore 离线架构/时序图（后续演进见热分支笔记）。</summary>
+  </entry>
+  <entry>
+    <title>xLLM NPU 推理执行主干</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/notes/xllm-execution-pipeline/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/notes/xllm-execution-pipeline/</id>
+    <updated>2026-07-08T00:00:00Z</updated>
+    <summary>一次 forward 从调度到采样穿过的四段流水线：step → prepare → forward → sample（附 Eager / ACL Graph / MTP 交互图），外加 stream 同步模型。</summary>
+  </entry>
+  <entry>
+    <title>Linear-State Prefix Cache 内部机制</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/notes/linear-state-prefix-cache-internals/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/notes/linear-state-prefix-cache-internals/</id>
+    <updated>2026-07-08T00:00:00Z</updated>
+    <summary>GDN recurrent state 无法零拷贝共享：save 走 scheduler 零拷贝换手（promotion），restore 走 worker 侧真拷贝，附四字段 scheduler↔worker 契约全流程交互追踪器。</summary>
+  </entry>
+  <entry>
+    <title>KV Cache Block 管理架构</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/notes/kv-cache-block-management/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/notes/kv-cache-block-management/</id>
+    <updated>2026-07-08T00:00:00Z</updated>
+    <summary>从 BlockManagerPool 到 Block 句柄的分层地图（附 8 槽位 ref_count 生命周期模拟器）：区分 deallocate 与 free，拆解 prefix cache / composite / hierarchy 与 linear-state slot。</summary>
+  </entry>
+</feed>
