@@ -1,0 +1,261 @@
+/* ==========================================================================
+   xLLM Notes · Lightweight Interactive Runtime (Zero Dependencies)
+   - Right-side TOC scroll-spy & layout fallback
+   - Light / Dark theme toggle (localStorage persisted)
+   - Reading progress bar
+   - Code block copy button
+   - Universal Tabs switcher (.tabs)
+   - Universal Table tag filter ([data-filter-target])
+   - Diagram click-to-zoom lightbox (.mermaid svg, .zoomable)
+   ========================================================================== */
+
+(function () {
+  "use strict";
+
+  const root = document.documentElement;
+  const THEME_KEY = "xllm-notes-theme";
+
+  /* 1. Apply saved theme immediately */
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === "dark" || saved === "light") {
+      root.setAttribute("data-theme", saved);
+    }
+  } catch (_) {}
+
+  /* 2. Inject theme toggle button into topbar */
+  const topbarInner = document.querySelector(".topbar-inner");
+  if (topbarInner && !topbarInner.querySelector(".theme-toggle")) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "theme-toggle";
+    btn.setAttribute("aria-label", "切换浅色/深色主题");
+
+    const syncLabel = () => {
+      const dark = root.getAttribute("data-theme") === "dark";
+      btn.textContent = dark ? "☀ 浅色" : "☾ 深色";
+    };
+    syncLabel();
+
+    btn.addEventListener("click", () => {
+      const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try { localStorage.setItem(THEME_KEY, next); } catch (_) {}
+      syncLabel();
+    });
+
+    topbarInner.appendChild(btn);
+  }
+
+  /* 3. Article layout fallback class + Reading progress bar */
+  const page = document.querySelector(".page");
+  const mainEl = page ? page.querySelector(":scope > main") : null;
+  const navEl = page ? page.querySelector(":scope > nav") : null;
+
+  if (page && mainEl && navEl) {
+    page.classList.add("has-toc-layout");
+  }
+
+  if (mainEl) {
+    const bar = document.createElement("div");
+    bar.className = "read-progress";
+    document.body.prepend(bar);
+
+    let ticking = false;
+    const updateProgress = () => {
+      const scrollTop = window.scrollY || root.scrollTop;
+      const maxScroll = root.scrollHeight - window.innerHeight;
+      const pct = maxScroll > 0 ? Math.min(100, Math.max(0, (scrollTop / maxScroll) * 100)) : 0;
+      bar.style.width = pct.toFixed(1) + "%";
+      ticking = false;
+    };
+    window.addEventListener("scroll", () => {
+      if (!ticking) {
+        requestAnimationFrame(updateProgress);
+        ticking = true;
+      }
+    }, { passive: true });
+    updateProgress();
+  }
+
+  /* 4. Right-side TOC Scroll-Spy */
+  if (navEl && mainEl) {
+    const links = Array.from(navEl.querySelectorAll('a[href^="#"]'));
+    const targets = links
+      .map((a) => {
+        const id = decodeURIComponent(a.getAttribute("href").slice(1));
+        const el = document.getElementById(id);
+        return el ? { a, el } : null;
+      })
+      .filter(Boolean);
+
+    if (targets.length > 0) {
+      const setActive = (activeLink) => {
+        links.forEach((a) => a.classList.toggle("active", a === activeLink));
+      };
+
+      const pickCurrent = () => {
+        const offset = 120;
+        let current = targets[0];
+        for (const item of targets) {
+          if (item.el.getBoundingClientRect().top <= offset) {
+            current = item;
+          } else {
+            break;
+          }
+        }
+        setActive(current.a);
+      };
+
+      let spyTick = false;
+      window.addEventListener("scroll", () => {
+        if (!spyTick) {
+          requestAnimationFrame(() => {
+            pickCurrent();
+            spyTick = false;
+          });
+          spyTick = true;
+        }
+      }, { passive: true });
+
+      pickCurrent();
+    }
+  }
+
+  /* 5. Code block Copy button (skip mermaid diagrams) */
+  document.querySelectorAll("pre").forEach((pre) => {
+    if (pre.classList.contains("mermaid") || pre.dataset.noCopy === "true") return;
+    if (pre.parentElement && pre.parentElement.classList.contains("pre-wrap")) return;
+
+    const wrap = document.createElement("div");
+    wrap.className = "pre-wrap";
+    pre.parentNode.insertBefore(wrap, pre);
+    wrap.appendChild(pre);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "copy-btn";
+    btn.textContent = "复制";
+
+    btn.addEventListener("click", async () => {
+      const text = pre.textContent || "";
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = "已复制";
+        btn.classList.add("copied");
+        setTimeout(() => {
+          btn.textContent = "复制";
+          btn.classList.remove("copied");
+        }, 1600);
+      } catch (_) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); } catch (__) {}
+        document.body.removeChild(ta);
+        btn.textContent = "已复制";
+        btn.classList.add("copied");
+        setTimeout(() => {
+          btn.textContent = "复制";
+          btn.classList.remove("copied");
+        }, 1600);
+      }
+    });
+
+    wrap.appendChild(btn);
+  });
+
+  /* 6. Universal Tabs Switcher */
+  document.querySelectorAll(".tabs").forEach((tabsEl) => {
+    const btns = Array.from(tabsEl.querySelectorAll(".tab-btn"));
+    const panels = Array.from(tabsEl.querySelectorAll(".tab-panel"));
+    if (!btns.length || !panels.length) return;
+
+    const activate = (targetName) => {
+      btns.forEach((b) => {
+        const active = b.dataset.tab === targetName;
+        b.setAttribute("aria-selected", active ? "true" : "false");
+        b.tabIndex = active ? 0 : -1;
+      });
+      panels.forEach((p) => {
+        p.hidden = p.dataset.panel !== targetName;
+      });
+    };
+
+    btns.forEach((btn, idx) => {
+      btn.addEventListener("click", () => activate(btn.dataset.tab));
+      btn.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight") {
+          const next = btns[(idx + 1) % btns.length];
+          activate(next.dataset.tab);
+          next.focus();
+        } else if (e.key === "ArrowLeft") {
+          const prev = btns[(idx - 1 + btns.length) % btns.length];
+          activate(prev.dataset.tab);
+          prev.focus();
+        }
+      });
+    });
+
+    const initial = btns.find((b) => b.getAttribute("aria-selected") === "true") || btns[0];
+    if (initial) activate(initial.dataset.tab);
+  });
+
+  /* 7. Universal Table Row Tag Filter */
+  document.querySelectorAll("[data-filter-target]").forEach((bar) => {
+    const tableId = bar.getAttribute("data-filter-target");
+    const table = document.getElementById(tableId);
+    if (!table) return;
+    const rows = Array.from(table.querySelectorAll("tbody tr"));
+    const pills = Array.from(bar.querySelectorAll(".filter-pill"));
+    const countEl = bar.querySelector(".filter-count");
+
+    const applyFilter = (tag) => {
+      let visible = 0;
+      rows.forEach((row) => {
+        const tags = (row.dataset.tags || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const show = tag === "all" || tags.includes(tag);
+        row.hidden = !show;
+        if (show) visible++;
+      });
+      pills.forEach((p) => p.classList.toggle("active", p.dataset.filter === tag));
+      if (countEl) countEl.textContent = `显示 ${visible} / ${rows.length} 项`;
+    };
+
+    pills.forEach((p) => {
+      p.addEventListener("click", () => applyFilter(p.dataset.filter || "all"));
+    });
+    applyFilter("all");
+  });
+
+  /* 8. Diagram Click-to-Zoom Lightbox */
+  let overlay = null;
+  const openLightbox = (svgNode) => {
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.className = "lightbox-overlay";
+      overlay.innerHTML = '<div class="lightbox-inner"></div>';
+      overlay.addEventListener("click", (e) => {
+        if (e.target === overlay) overlay.hidden = true;
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && overlay && !overlay.hidden) overlay.hidden = true;
+      });
+      document.body.appendChild(overlay);
+    }
+    const inner = overlay.querySelector(".lightbox-inner");
+    inner.innerHTML = "";
+    const clone = svgNode.cloneNode(true);
+    clone.removeAttribute("style");
+    inner.appendChild(clone);
+    overlay.hidden = false;
+  };
+
+  document.addEventListener("click", (e) => {
+    const svg = e.target.closest(".mermaid svg, svg.zoomable");
+    if (svg) openLightbox(svg);
+  });
+})();
