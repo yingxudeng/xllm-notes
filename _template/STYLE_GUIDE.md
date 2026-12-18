@@ -48,7 +48,10 @@
 | 对照标签页 | `.tabs > .tab-bar > .tab-btn[data-tab]` + `.tab-panel[data-panel]` | 点击与方向键切换，打印 PDF 时自动全部展开 |
 | 表格标签筛选 | `.filter-bar[data-filter-target="table-id"]` + `.filter-pill[data-filter]` + `<tr data-tags="a,b">` | 实时过滤表格行并更新计数 `.filter-count` |
 | 交互演示容器 | `.demo-box > .demo-head + .demo-stage + .demo-caption` | 统一卡片边框、标题徽章、按钮样式，参考 `notes/ascend-910a3-kernel-pitfalls/index.html` |
-| 图表放大 | `svg.zoomable` 或 `.mermaid svg` | 点击弹出居中灯箱，`Esc` 或点击背景关闭 |
+| 图表放大 | `figure.svg-diagram > svg.zoomable` | 点击弹出居中灯箱，`Esc` 或点击背景关闭 |
+| 章节直达锚点 | 任意 `section[id] > h2` 或 `h2/h3[id]` | 悬停自动浮出 `#` 按钮，点击复制带 `#id` 的直达链接 |
+| 行内术语气泡 | `<span class="term" data-tip="简短解释">术语</span>` | 悬停/聚焦/点击弹出轻量解释气泡，不打断主线阅读 |
+| 文末系列导航 | `.series-nav > .series-nav-title + .series-grid > a.series-link` | 串联前置/后续/关联报告，形成完整阅读路径 |
 
 ## 4. 交互与写作原则
 
@@ -56,11 +59,7 @@
 - **工程师口吻**：先给现象、实测数字、根因和适用边界；不使用营销词或空泛拔高。
 - **公开仓库脱敏**：发到本公开仓库前，务必检查并去除内网 IP、内部域名/平台名、内部业务代号、个人绝对路径。
 
-## 5. 导出离线单文件
+## 5. 导出离线单文件与更新 RSS
 
-如需把某篇文章单独发给同事离线双击打开（不带整个仓库目录）：
-
-```bash
-python3 scripts/pack_standalone.py notes/ascend-910a3-kernel-pitfalls/index.html
-# 默认输出到 /tmp/ascend-910a3-kernel-pitfalls-standalone.html，也可用 -o 指定路径
-```
+- **打包单文件**（单独发给同事离线双击打开）：`python3 scripts/pack_standalone.py notes/<slug>/index.html`
+- **更新 RSS 订阅源**（新增卡片到 `index.html` 后执行）：`python3 scripts/gen_feed.py`（自动重写根目录 `feed.xml`）

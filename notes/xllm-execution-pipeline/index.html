@@ -5,6 +5,46 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>xLLM NPU 推理执行主干 · xLLM Notes</title>
   <link rel="stylesheet" href="../../assets/theme.css">
+  <style>
+    .pipe-row {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .pipe-card {
+      text-align: left;
+      padding: 11px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--bg);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .pipe-card:hover { border-color: var(--accent-border); }
+    .pipe-card.active { border-color: var(--accent); background: var(--accent-soft); }
+    .pipe-step { font-family: var(--font-mono); font-size: 11px; color: var(--terra); font-weight: 600; }
+    .pipe-name { font-size: 13.5px; font-weight: 700; color: var(--ink); margin: 3px 0; }
+    .pipe-stream { font-family: var(--font-mono); font-size: 11px; color: var(--muted); }
+    .pipe-detail {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .pipe-kv {
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--surface-alt);
+      font-size: 12.5px;
+    }
+    .pipe-kv-k { font-family: var(--font-mono); font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    .pipe-kv-v { color: var(--ink); line-height: 1.55; }
+    @media (max-width: 720px) {
+      .pipe-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .pipe-detail { grid-template-columns: 1fr; }
+    }
+  </style>
 </head>
 <body>
   <div class="topbar">
@@ -25,6 +65,7 @@
         <span class="tag">Runtime</span>
         <span class="tag">NPU</span>
         <span class="tag">执行流程</span>
+        <span class="tag">2026-07-08</span>
       </div>
     </header>
 
@@ -43,8 +84,25 @@
       <section id="overview">
         <h2>0. 一页全景</h2>
         <p>
-          从 scheduler 攒出一个 batch，到把采样结果写回 sequence，中间是一条清晰的四段流水线。先建立这张整体图，后面各节再逐段展开。
+          从 scheduler 攒出一个 batch，到把采样结果写回 sequence，中间是一条清晰的四段流水线。先在下面交互图里切换模式并点选任意阶段，建立整体流向：
         </p>
+
+        <div class="demo-box" id="pipe-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互图：四段执行流水线（点击阶段查看详情） <span class="demo-badge">Pipeline</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn active" data-pipe-mode="eager">Eager（默认）</button>
+              <button type="button" class="demo-btn" data-pipe-mode="graph">ACL Graph Replay</button>
+              <button type="button" class="demo-btn" data-pipe-mode="mtp">MTP 投机解码</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="pipe-row" id="pipe-cards"></div>
+            <div class="pipe-detail" id="pipe-detail"></div>
+          </div>
+          <div class="demo-caption" id="pipe-caption"></div>
+        </div>
+
         <pre class="ascii"><code>Scheduler 攒出 Batch（一组 Sequence）
         │
         ▼  Executor::prepare_inputs(batch)
@@ -259,8 +317,147 @@ replay（命中 bucket）:
           sample：logits + params → SampleOutput。
         </div>
       </section>
+      <div class="series-nav">
+        <div class="series-nav-title">系列导航 · xLLM 运行时与内存管理</div>
+        <div class="series-grid">
+          <a class="series-link" href="../kv-cache-block-management/">
+            <span class="series-role">下一篇 · 内存分层</span>
+            <span class="series-name">KV Cache Block 管理架构</span>
+            <span class="series-hint">BlockManagerPool 到 Block 句柄、refcount 与 PrefixCache 回收</span>
+          </a>
+          <a class="series-link" href="../linear-state-prefix-cache-internals/">
+            <span class="series-role">进阶 · 线性注意力</span>
+            <span class="series-name">Linear-State Prefix Cache 内部机制</span>
+            <span class="series-hint">GDN recurrent state 的零拷贝 promotion 与 worker restore</span>
+          </a>
+          <a class="series-link" href="../ascend-910a3-kernel-pitfalls/">
+            <span class="series-role">算子与硬件调优</span>
+            <span class="series-name">Ascend 910 A3 算子调优踩坑与证伪笔记</span>
+            <span class="series-hint">CANN 9 下的 aclrtNotify、192 MiB L2 与 16 KiB I-Cache</span>
+          </a>
+        </div>
+      </div>
     </main>
   </div>
   <script defer src="../../assets/article.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      const stages = [
+        {
+          step: "STAGE 1",
+          name: "prepare (host)",
+          stream: { eager: "CPU 线程池", graph: "CPU 线程池", mtp: "CPU 线程池" },
+          entry: {
+            eager: "BatchInputBuilder::build_forward_input()",
+            graph: "同 base；decode 按 min_decoding_batch_size 补齐",
+            mtp: "每序列展开 1+K 行，填入负 placeholder [-1, -2, ...]"
+          },
+          io: {
+            eager: "Batch → ForwardInput(CPU)：token_ids / positions / slot_mapping / block_tables",
+            graph: "Batch → 对齐后的 ForwardInput(CPU)（分桶推迟到 run()）",
+            mtp: "Target hidden state 从 EmbeddingCache 取出构造 draft 双行输入"
+          },
+          note: {
+            eager: "prefill 取 [n_kv_cache_tokens, seq_len)，decode 只取最后一个 token。",
+            graph: "ACL Graph executor 的 prepare_inputs 与 base 一致，不在 host 侧建图。",
+            mtp: "draft KV cache 独立定容分配，不走 prefix cache 查找。"
+          }
+        },
+        {
+          step: "STAGE 2",
+          name: "prepare (device)",
+          stream: { eager: "prepare_stream_", graph: "prepare_stream_ + DeviceCaptureLock", mtp: "prepare_stream_" },
+          entry: {
+            eager: "WorkerImpl::prepare_work_before_execute()",
+            graph: "持 DeviceCaptureLock 防 capture 被异步 H2D 打断",
+            mtp: "H2D 搬运 + draft placeholder 占位准备"
+          },
+          io: {
+            eager: "ForwardInput(CPU) → ForwardInput(NPU) + metadata_ready_event",
+            graph: "H2D 完成并 record_event()，供 replay 前拷入持久 buffer",
+            mtp: "Target / Draft 各自 prepare，完成跨流 event 同步"
+          },
+          note: {
+            eager: "包含 CP/DP/EP padding、apply_kv_block_swaps 与 GDN state restore。",
+            graph: "末尾 record_event()，forward 流 wait_event 实现跨流无阻塞衔接。",
+            mtp: "MTP 内层 worker 关闭 schedule overlap，走 prepare 阶段 restore。"
+          }
+        },
+        {
+          step: "STAGE 3",
+          name: "forward",
+          stream: { eager: "compute_stream", graph: "capture_stream_ / compute_stream", mtp: "compute_stream (Draft×K + Target)" },
+          entry: {
+            eager: "BaseExecutorImpl::run() → model_->forward()",
+            graph: "AclGraphExecutorImpl::run() → capture 或 replay()",
+            mtp: "循环 K 次 draft(1 层) → 覆写 placeholder → target 一次并行 verify"
+          },
+          io: {
+            eager: "tokens + kv_caches + params → hidden_states",
+            graph: "non_blocking 拷进固定持久 buffer → graph.replay() → hidden_states 切片",
+            mtp: "Draft 产出 K 个候选 token → Target 产出 K+1 个位置 logits"
+          },
+          note: {
+            eager: "普通 chunked prefill、超长序列或 VLM 均回退 eager。",
+            graph: "bucket 按 1/2/4/8 及 16 的倍数归桶；依赖固定地址持久 buffer 复用 mempool。",
+            mtp: "一次 target forward 并行验证 K+1 个位置，均摊 HBM 权重读取带宽。"
+          }
+        },
+        {
+          step: "STAGE 4",
+          name: "logits & sample",
+          stream: { eager: "compute_stream → 回 scheduler", graph: "compute_stream → 回 scheduler", mtp: "compute_stream → RejectionSampler" },
+          entry: {
+            eager: "model_->logits(selected) → Sampler::forward()",
+            graph: "同 base，仅对 selected_token_idxes 算 lm_head",
+            mtp: "逐位对比 target_p / draft_p，拒绝时从 max(0, target_p - draft_p) 重采"
+          },
+          io: {
+            eager: "hidden_states → logits → SampleOutput → ForwardOutput",
+            graph: "hidden_states → next_tokens（仅 driver 组装 ForwardOutput）",
+            mtp: "accepted tokens + bonus token → 写回 EmbeddingCache 供下步使用"
+          },
+          note: {
+            eager: "顺序：penalties → top-k/top-p → softmax → greedy/random/mixed。",
+            graph: "非 driver / 非 overlap / 非 spec 的纯计算 worker 提前返回 nullopt。",
+            mtp: "KV slot 级回滚由 scheduler 按实际 accepted 数推进，worker 无显式 rollback。"
+          }
+        }
+      ];
+
+      let mode = "eager";
+      let activeIdx = 0;
+      const modeBtns = Array.from(document.querySelectorAll("[data-pipe-mode]"));
+      const elCards = document.getElementById("pipe-cards");
+      const elDetail = document.getElementById("pipe-detail");
+      const elCap = document.getElementById("pipe-caption");
+
+      function render() {
+        modeBtns.forEach((b) => b.className = "demo-btn" + (b.dataset.pipeMode === mode ? " active" : ""));
+        elCards.innerHTML = "";
+        stages.forEach((st, i) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "pipe-card" + (i === activeIdx ? " active" : "");
+          btn.innerHTML =
+            `<div class="pipe-step">${st.step}</div>` +
+            `<div class="pipe-name">${st.name}</div>` +
+            `<div class="pipe-stream">${st.stream[mode]}</div>`;
+          btn.addEventListener("click", () => { activeIdx = i; render(); });
+          elCards.appendChild(btn);
+        });
+        const cur = stages[activeIdx];
+        elDetail.innerHTML =
+          `<div class="pipe-kv"><div class="pipe-kv-k">入口 / 关键动作</div><div class="pipe-kv-v"><code>${cur.entry[mode]}</code></div></div>` +
+          `<div class="pipe-kv"><div class="pipe-kv-k">输入 → 产物</div><div class="pipe-kv-v">${cur.io[mode]}</div></div>` +
+          `<div class="pipe-kv"><div class="pipe-kv-k">执行流归属</div><div class="pipe-kv-v"><code>${cur.stream[mode]}</code></div></div>`;
+        elCap.textContent = cur.note[mode];
+      }
+
+      modeBtns.forEach((b) => b.addEventListener("click", () => { mode = b.dataset.pipeMode; render(); }));
+      render();
+    })();
+  </script>
 </body>
 </html>

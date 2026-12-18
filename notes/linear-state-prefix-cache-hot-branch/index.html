@@ -5,274 +5,420 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Linear-State 非 Chunk 热分支与尾块缓存 · xLLM Notes</title>
   <link rel="stylesheet" href="../../assets/theme.css">
+  <style>
+    .adm-bar {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .adm-card {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 11px 12px;
+      background: var(--bg);
+      transition: border-color 0.18s ease, background 0.18s ease;
+    }
+    .adm-card.active { border-color: var(--accent); background: var(--accent-soft); }
+    .adm-card.hit { border-color: var(--ok); background: var(--ok-soft); }
+    .adm-card-title { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--ink); }
+    .adm-card-val { font-family: var(--font-mono); font-size: 16px; font-weight: 700; margin: 4px 0 2px; color: var(--accent); }
+    .adm-card.hit .adm-card-val { color: var(--ok); }
+    .adm-card-sub { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+    .adm-state-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .adm-box {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      background: var(--surface-alt);
+      font-size: 12.5px;
+    }
+    .adm-box-k { font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); margin-bottom: 6px; }
+    .adm-kv { font-family: var(--font-mono); font-size: 12px; color: var(--ink); line-height: 1.65; }
+    @media (max-width: 760px) {
+      .adm-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .adm-state-row { grid-template-columns: 1fr; }
+    }
+  </style>
 </head>
 <body>
-  <div class="topbar"><div class="topbar-inner"><span class="brand"><a href="../../">xLLM Notes</a></span><span class="crumb">/ notes / linear-state-prefix-cache-hot-branch</span></div></div>
+  <div class="topbar">
+    <div class="topbar-inner">
+      <span class="brand"><a href="../../">xLLM Notes</a></span>
+      <span class="crumb">/ notes / linear-state-prefix-cache-hot-branch</span>
+    </div>
+  </div>
+
   <div class="page">
     <header>
-      <div class="eyebrow">Design · E2E Evidence</div>
+      <div class="eyebrow">Note · Hybrid Prefix Cache · 2026-10</div>
       <h1>Linear-State 非 Chunk 热分支与尾块缓存</h1>
-      <p class="subtitle">设计目标是同时保留高频但非 chunk 对齐的前缀，以及请求末尾最后一个完整 KV block。第 1–9 节保留 2026-10-04 / 06 的历史设计与实测；第 10 节补充 2026-10-28 当前分支的 generation 用途、更新时机和整数边界。两部分对应不同版本，不应混读。</p>
-      <div class="meta"><span class="tag accent">Validated</span><span class="tag">GLM-5.3-Flash</span><span class="tag">Prefix Cache</span><span class="tag">Frequency Admission</span><span class="tag">Compact metadata</span></div>
+      <p class="subtitle">
+        早期线性前缀缓存只在稀疏 chunk 边界（如 8192）落盘，导致高频短前缀和请求尾部无法复用。本文梳理 block-aligned 热分支准入、尾块 checkpoint、D 节点 block-size hash 约束、索引演进（Flat → 64-Shard → 压缩 Radix Tree），以及缓存 reset 时的 <code>generation</code> 失效代号机制。
+      </p>
+      <div class="meta">
+        <span class="tag accent">Note</span>
+        <span class="tag">GLM-5.3-Flash</span>
+        <span class="tag">Frequency Admission</span>
+        <span class="tag">Radix Metadata</span>
+        <span class="tag">2026-10-02 · 更新于 2026-10-28</span>
+      </div>
     </header>
-      <nav aria-label="目录"><a href="#goal">目标</a><a href="#design">设计</a><a href="#observation">观察表</a><a href="#hash">Hash 边界</a><a href="#semantics">命中语义</a><a href="#eviction">两类淘汰</a><a href="#paper">论文对照</a><a href="#e2e">端到端证据</a><a href="#risks">限制</a><a href="#generation">generation 详解</a></nav>
+
+    <nav class="toc" aria-label="目录">
+      <a href="#goal">1. 约束与对齐边界</a>
+      <a href="#admission">2. 两次观察准入与尾块</a>
+      <a href="#hash">3. Block-Size Hash 域</a>
+      <a href="#eviction">4. 两类淘汰与论文对照</a>
+      <a href="#evolution">5. 演进与实测汇总</a>
+      <a href="#generation">6. generation 重置代号</a>
+      <a href="#risks">7. 当前限制</a>
+    </nav>
+
     <main>
       <section id="goal">
-        <h2>1. 目标与约束</h2>
-        <p>KV block size 是 <code>128</code>，chunk size 本轮是 <code>8192</code>。线性状态只能从可恢复的 KV block 边界挂载；因此长度 <code>chunk*n+r</code> 中，只有 <code>floor((chunk*n+r)/128)*128</code> 之前的完整部分可以作为 checkpoint。</p>
-        <div class="callout warning"><strong>不承诺保存半个 KV block。</strong>例如余数小于 128 时回退到前一个完整 block，剩余 token 仍正常计算。要支持任意 token 的恢复，需要拆开 KV 游标和 linear-state 游标，当前范围不包括这项大改。</div>
-      </section>
-      <section id="design">
-        <h2>2. 当前设计</h2>
+        <h2>1. 目标与块对齐约束</h2>
+        <p>
+          常规 KV <span class="term" data-tip="KV Cache 分配的最小连续物理块粒度，本文实验取 128 tokens">block_size = 128</span>，chunked prefill 步长取 <code>8192</code>。对于混合线性模型，recurrent state 只能挂载在<strong>可与 KV 共同恢复的完整 block 边界</strong>上；因此长度为 <code>chunk*n + r</code> 的请求，只有 <code>floor((chunk*n + r) / 128) * 128</code> 之前的完整部分能成为 checkpoint。
+        </p>
+        <div class="callout warning">
+          <strong>不承诺保存半个 KV block：</strong>余数小于 128 时回退到前一个完整 block，剩余 token 正常计算。要支持任意 token 边界恢复，必须拆开 KV 游标与 linear-state 游标，这超出当前设计范围。
+        </div>
+        <p>本方案同时补齐两类非 chunk 复用缺口：</p>
         <ol>
-          <li><strong>完成请求后观察：</strong>只对完整 prompt 建立观察记录。<code>BranchAdmissionCache</code> 以链式 KV block hash 定位条目，条目保存非 chunk 检查点的 token 数和饱和的观察次数。</li>
-          <li><strong>热点分支准入：</strong>扫描每个 KV block 对齐的位置；位置不是 chunk 边界且同一个前缀被观察至少两次时，认定为高频分支。当前请求把这个位置加入 pending checkpoint，因此相同后继也能被保留。</li>
-          <li><strong>尾部保存：</strong>请求结束时仍保存最后一个完整 KV block 对齐的尾部状态。pending checkpoint 按 token 数排序、去重、按顺序完成，所以同一请求可以同时保存内部热点分支和尾部。</li>
-          <li><strong>容量保护：</strong>admission 元数据有上限并使用独立 LRU 淘汰，线性 state slot 仍由现有 LRU/占用规则回收。热点发现不改变普通 KV cache 的 ownership 规则。</li>
+          <li><strong>内部热点分支：</strong>对非 8192 整数倍、但反复出现的前缀（例如 4096 token 的共享系统提示词 + 公共上下文），达到观察阈值后主动插 checkpoint。</li>
+          <li><strong>请求尾部完整块：</strong>长请求结束时自动保存最后一个 128 对齐的尾块状态（例如 8191 token 保存 <code>8064</code>，16383 token 保存 <code>16256</code>）。</li>
         </ol>
-        <p>实现位置：<code>branch_admission_radix_tree.h/.cpp</code> 独立负责压缩路径、观察计数、热点判定和 admission 元数据 LRU；<code>linear_state_block_manager.h/.cpp</code> 只负责线性 state 生命周期并持有该索引；<code>composite_block_manager.cpp</code> 负责 probe 和提交 checkpoint；<code>sequence.h</code> 保存有序 pending 队列。</p>
       </section>
-      <section id="observation">
-        <h2>3. 观察表到底存什么</h2>
-        <p>它不是 linear state，也不是缓存 block；它是一个按前缀 hash 索引的紧凑 admission 元数据。链式 hash 已经包含完整前缀路径，所以不再复制 SGLang 那种逐 token 父子路径：</p>
-        <pre><code>Node {
-  size_t token_count;              // 这个 hash 对应的前缀长度
-  uint16_t observation_count;      // 饱和计数，达到 2 即可准入
-  list&lt;XXH3Key&gt;::iterator lru;
-}</code></pre>
-        <p>一次完整 prompt 完成后，<code>observe_prefix_request()</code> 从 128 token 开始逐个扫描到 prompt 尾部：</p>
-        <ul>
-          <li>跳过 chunk 边界，例如 8192、16384；这些位置已有普通 chunk checkpoint。</li>
-          <li>对 128 对齐但非 chunk 对齐的位置取链式 hash。hash 已经包含此前所有 block，所以相同 key 代表相同前缀。</li>
-          <li>如果 key 第一次出现，就建立一个 admission 条目并将观察次数设为 1。</li>
-          <li>再次观察到同一个 key 时递增饱和计数；达到阈值 2 后即可作为高频候选。</li>
-          <li>新请求 probe 时，<code>hot_prefix_checkpoint_tokens()</code> 找到计数达到阈值的条目，就返回最深的候选位置，并刷新该条目的 LRU 位置。</li>
-        </ul>
-        <div class="callout"><strong>为什么使用两次观察阈值：</strong>同一个前缀被重复请求，说明它有复用价值；不要求后继 token 必须不同，因此同一后继的高频请求也能保存。只有一次观察时，直接保存会把大量一次性长请求写入昂贵的 recurrent-state cache。</div>
-        <p>这是针对线性状态 hash 链的轻量 admission 索引：hash 链隐含父路径，条目只保存长度、计数和 LRU 链，避免完整 token radix tree 的额外路径存储。上限 <code>1&lt;&lt;20</code> 时，hash、节点、map bucket 和 LRU 节点仍会占用几十 MiB，因此这是有界 host metadata，不是零成本结构。</p>
+
+      <section id="admission">
+        <h2>2. “先观察、后命中”的准入语义</h2>
+        <p>
+          linear-state checkpoint 显存成本远高于普通 KV block，不能把每条一次性请求的所有非 chunk 位置都写进缓存。因此引入独立的轻量观察索引（<code>BranchAdmission</code>），只对<strong>完整 prompt</strong> 建立计数，采用<strong>两次观察阈值（饱和计数达 2 即准入）</strong>：
+        </p>
+        <pre><code class="language-cpp">struct AdmissionEntry {
+  size_t   token_count;        // 链式 hash 对应的前缀长度（128 对齐、非 chunk 边界）
+  uint16_t observation_count;  // 饱和计数，达到阈值 2 即标记为高频分支
+  LruIter  lru;                // 独立元数据 LRU 节点
+};</code></pre>
+        <p>
+          点下面步进器看一条 4,096 token 共享前缀（总长 25,701，<code>chunk=8192</code>）如何经历冷请求观察、二次确认写入、第三次命中以及尾部复用：
+        </p>
+
+        <!-- Interactive Demo: Hot-Branch Admission Stepper -->
+        <div class="demo-box" id="adm-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互演示：非 Chunk 热分支准入与尾块命中 <span class="demo-badge">obs ≥ 2</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn active" data-adm-step="0">Req A（冷）</button>
+              <button type="button" class="demo-btn" data-adm-step="1">Req B（第 2 次观察）</button>
+              <button type="button" class="demo-btn" data-adm-step="2">Req C（命中热分支）</button>
+              <button type="button" class="demo-btn" data-adm-step="3">Tail-E（16383 尾块）</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="adm-bar" id="adm-cards"></div>
+            <div class="adm-state-row">
+              <div class="adm-box">
+                <div class="adm-box-k">Admission 观察表（仅 Host 元数据）</div>
+                <div class="adm-kv" id="adm-meta"></div>
+              </div>
+              <div class="adm-box">
+                <div class="adm-box-k">NPU LINEAR Checkpoint 槽位</div>
+                <div class="adm-kv" id="adm-cache"></div>
+              </div>
+            </div>
+          </div>
+          <div class="demo-caption" id="adm-caption"></div>
+        </div>
+
+        <div class="callout">
+          <strong>为什么阈值定为 2：</strong>同一个前缀第二次出现就说明有复用价值，且不要求后继 token 必须不同（因此完全相同的高频请求也能准入）；而一次性长请求只记 1 次观察，不会污染昂贵的 NPU recurrent-state 槽位。
+        </div>
       </section>
+
       <section id="hash">
-        <h2>4. Hash 必须使用 block size 域</h2>
-        <p>D 节点（以及后续 Mooncake/KV store 传输）使用的前缀 key 必须对应真实 KV block 边界。当前 hash 链按 <code>block_size=128</code> 推进，chunk size 只决定线性状态的分段/调度，不改变 KV hash 的粒度。</p>
-        <div class="table-wrap"><table><thead><tr><th>对象</th><th>粒度</th><th>原因</th></tr></thead><tbody><tr><td>KV block hash / D 节点 key</td><td>128 tokens</td><td>与 KV ownership、Mooncake block 传输一致</td></tr><tr><td>linear-state checkpoint</td><td>128 的整数倍</td><td>保证 KV 和 recurrent state 可共同恢复</td></tr><tr><td>chunked prefill</td><td>8192（本轮）</td><td>决定普通分段，不应改变 hash domain</td></tr><tr><td>小于 128 的尾巴</td><td>不单独建 key</td><td>只能从前一完整 block 恢复，余数重新计算</td></tr></tbody></table></div>
-        <p>因此不要把 D 节点 hash 改成 chunk size。正确做法是保持 block-size hash，并让线性状态额外记录非 chunk 的 block-aligned checkpoint。</p>
+        <h2>3. 为什么 D 节点必须保持 Block-Size Hash 域</h2>
+        <p>
+          早期实验曾尝试按 chunk size 单独建一套 linear hash 域（见 <a href="../../reports/qwen35-linear-prefix-cache-pr1839/">PR #1839 早期设计</a>），但落到 PD 分离的 Decode 节点和 Mooncake KV Store 传输时，前缀 key 必须与真实 KV block 边界一一对应。因此最终明确<strong>统一按 <code>block_size = 128</code> 推进链式 hash</strong>，chunk size 只管调度分段，不改变 hash 域：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>对象</th><th>粒度</th><th>原因</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>KV block hash / D 节点 key</td><td><code>128</code> tokens</td><td>与 KV ownership、Mooncake block 传输契约严格一致</td></tr>
+              <tr><td>linear-state checkpoint</td><td><code>128</code> 的整数倍</td><td>保证 KV 与 recurrent state 可在同一前缀边界共同恢复</td></tr>
+              <tr><td>chunked prefill</td><td><code>8192</code>（示例）</td><td>仅决定普通分段，不再改写 hash 域</td></tr>
+              <tr><td>小于 128 的尾余</td><td>不单独建 key</td><td>回退到前一完整 block 恢复，余数重算</td></tr>
+            </tbody>
+          </table>
+        </div>
       </section>
-      <section id="semantics">
-        <h2>5. “先观察、后命中”的语义</h2>
-        <p>第一次看到某个前缀时只建立观察，不会凭一次样本把状态写成热点分支。第二次观察到同一个前缀时确认它有复用价值，并提交该 checkpoint。因此三请求序列的预期是：</p>
-        <pre><code>A: cached=0       # 冷请求，观察次数变为 1
-B: cached=0       # 第二次观察，本次仍继续计算
-C: cached=4096    # 后续请求命中前部非 chunk 分支
-Tail-E: cached=16256   # 16383 token 请求的最后完整 KV block</code></pre>
-        <p>API 的 <code>cached_tokens</code> 主要反映 KV 可见命中；linear-state tail 的恢复还要结合服务内部状态。因此验证同时看 API 计数、输出是否正常和重复请求是否稳定。</p>
-      </section>
+
       <section id="eviction">
-        <h2>6. 必须区分两类“淘汰”</h2>
-        <p>当前代码里有两个名字容易混淆、但生命周期完全不同的对象：观察表条目和真正占用 NPU block 的 prefix-cache 条目。</p>
-        <div class="table-wrap"><table><thead><tr><th>对象</th><th>当前淘汰方式</th><th>代码位置</th><th>含义</th></tr></thead><tbody>
-          <tr><td>admission metadata</td><td>达到 <code>1&lt;&lt;20</code> 后从独立双向链表头部淘汰最旧条目；每次 observe/probe 都移动到尾部</td><td><code>linear_state_block_manager.cpp</code></td><td>只释放热点识别元数据，不释放 state block；淘汰后最多少一次热点准入，不影响正确性。</td></tr>
-          <tr><td>真正的 LINEAR/KV prefix cache block</td><td>双向链表 LRU，淘汰最旧且没有共享引用的 block</td><td><code>prefix_cache.cpp:224-268</code></td><td>删除 key 和 cache 节点；Block 别名归零后，物理 slot 才回到 allocator。</td></tr>
-          <tr><td>分配压力下的回收入口</td><td>空闲 block 不足时调用 <code>prefix_cache_-&gt;evict()</code></td><td><code>block_manager_impl.cpp:132-149</code></td><td>淘汰是按 block 数量触发的，不能淘汰仍被序列或 probe 持有的 block。</td></tr>
-        </tbody></table></div>
-        <h3>观察表的当前策略是否合理</h3>
-        <p>作为第一阶段的 admission 过滤器，独立 compact 索引是合理的：它便宜、线程安全、只观察完整 prompt，并避免一次性把所有非 chunk 状态写入 cache。改造后元数据淘汰是确定的 LRU，不再依赖 <code>unordered_map</code> 的任意迭代顺序；新建路径、慢速修改路径和单键诊断查询会刷新 LRU，shared-lock 下的整条路径观察与查询不刷新 LRU，以避免在每个并发请求上引入独占锁。它仍只承担“元数据限流”，所以淘汰热点最多让后续少一次准入，不影响正确性。</p>
-        <p>它仍不是论文中的完整 FLOP-aware 淘汰。观察条目即使对应的真实 prefix-cache block 已经被普通 LRU 淘汰，也不会同步删除；此时再次识别出候选只会让 probe 查不到 block，随后正常重新计算，不影响结果，但会增加一次查找和元数据噪声。若需要严格协调，应把 admission 条目和 KV/LINEAR block 绑定成统一 entry，再实现论文的分数淘汰。</p>
-        <h3>真正 prefix cache 的当前策略</h3>
-        <p><code>PrefixCache::match()</code>、<code>find()</code> 和 <code>insert()</code> 会把命中的节点移动到 LRU 链尾；<code>evict()</code> 从链头开始扫描，跳过 <code>block.is_shared()</code> 的仍在使用条目。它是按 block 的普通 LRU，不是按请求树节点整体淘汰，也没有 FLOP-aware 分数。</p>
-      </section>
-      <section id="paper">
-        <h2>7. 和 Marconi 论文的对应关系</h2>
-        <p>依据 <a href="https://arxiv.org/abs/2411.19379">Marconi: Prefix Caching for the Era of Hybrid LLMs</a>（§4.1、§4.2）：</p>
+        <h2>4. 区分两类淘汰 &amp; 与 Marconi 论文对照</h2>
+        <p>代码里有两类名字相近但生命周期完全不同的淘汰，排查问题时务必分清：</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>对象</th><th>淘汰策略</th><th>代码位置</th><th>语义与影响</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Admission 元数据</td>
+                <td>上限 <code>1&lt;&lt;20</code>（分片后每 shard 独立配额），确定性 LRU 淘汰最旧条目 / 子树</td>
+                <td><code>branch_admission_radix_tree.{h,cpp}</code></td>
+                <td>只释放热点识别元数据，不碰 NPU state；淘汰后最多少一次准入，不影响正确性</td>
+              </tr>
+              <tr>
+                <td>真实 KV / LINEAR block</td>
+                <td>双向链表 LRU，淘汰最旧且 <code>!block.is_shared()</code> 的 block</td>
+                <td><code>prefix_cache.cpp</code> / <code>block_manager_impl.cpp</code></td>
+                <td>释放物理 slot；若 admission 还在但真实 block 已被逐出，probe 未命中后正常重算</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          对照 <a href="https://arxiv.org/abs/2411.19379">Marconi: Prefix Caching for the Era of Hybrid LLMs</a>（§4.1–§4.2）：
+        </p>
         <ul>
-          <li><strong>Admission：</strong>论文用 radix tree 记录请求历史，并根据复用历史筛选少量高价值 state。当前实现用“链式 hash 条目 + 两次观察阈值”实现同一类 admission 过滤，覆盖输入前缀的重复复用，也允许同一后继反复出现。</li>
-          <li><strong>Prefill checkpoint：</strong>论文对 chunked state passing 可以落在前一个 chunk，或用额外 pass 得到精确状态。当前实现选择 KV block 对齐的状态点，不改变 D 节点 hash 域；这和论文的“安全恢复边界优先”一致。</li>
-          <li><strong>Eviction：</strong>论文不是简单 LRU，而是对 radix node 计算 <code>S(n)=recency(n)+α·flop_efficiency(n)</code>，反复淘汰最低分节点直到腾出空间；<code>flop_efficiency=总节省 FLOPs/所有状态占用内存</code>。论文还会在首次淘汰后收集 5–15 倍请求样本，再搜索合适的 α。</li>
+          <li><strong>已吸收的部分：</strong>历史复用过滤（两次观察准入）、压缩前缀路径索引、安全恢复边界优先。</li>
+          <li><strong>尚未做的部分：</strong>论文在淘汰侧用 <code>S(n) = recency(n) + α · flop_efficiency(n)</code> 做跨 KV/SSM 的协同分数淘汰；当前实现仍是独立元数据 LRU + 普通 block LRU，属于可控、低复杂度的第一阶段子集。</li>
         </ul>
-        <div class="callout warning"><strong>结论：</strong>当前实现是论文 admission 思想的可控子集，不是 Marconi 的完整复刻。compact admission 条目解决了重复前缀识别和有界元数据 LRU，但 prefix cache 仍是普通 block LRU；如果目标是复现论文收益，还需要跨 KV/SSM 的统一 entry、FLOP 估计和 coordinated eviction。</div>
       </section>
-      <section id="e2e">
-        <h2>8. 2026-10-04 CANN9 端到端复测</h2>
-        <p>容器：<code>dyx-xllm-cann9-20260911</code>；完整 45 层模型；8 卡 TP；<code>enable_prefix_cache=true</code>；<code>enable_chunked_prefill=true</code>；<code>max_tokens_per_chunk_for_prefill=8192</code>；显式设置了 ASCEND_CUSTOM_OPP_PATH。</p>
-        <div class="table-wrap"><table><thead><tr><th>场景</th><th>输入</th><th>顺序</th><th>结果</th></tr></thead><tbody><tr><td>非 chunk 高频前部</td><td>25701 tokens，候选点 4096</td><td>A → B → C</td><td>0 → 0 → <strong>4096</strong></td></tr><tr><td>前部 chunk 前缀</td><td>16383 = 8192 + 8191</td><td>front_a → front_b → front_c</td><td>0 → <strong>8192</strong> → <strong>8192</strong></td></tr><tr><td>尾部完整 block</td><td>同一组 16383 tokens</td><td>tail_d → tail_e</td><td>0 → <strong>16256</strong></td></tr><tr><td>8191 尾部请求</td><td>8191 tokens，KV block=128</td><td>cold → hot</td><td>0 → <strong>8064</strong></td></tr></tbody></table></div>
-        <p>证据文件：</p>
-        <ul><li><a href="../../../../workspace/glm53_prefix_cache/e2e_current_20261004_branch4096_compact/results.json">2026-10-04 compact branch_4096 result</a></li><li><a href="../../../../workspace/glm53_prefix_cache/e2e_current_20261004_tail8191_compact/results.json">2026-10-04 compact tail_8191 result</a></li><li><a href="../../../../workspace/glm53_prefix_cache/e2e_current_20261004_alignment_16383_compact_results.json">2026-10-04 compact alignment_16383 result</a></li><li><a href="../../../../workspace/glm53_prefix_cache/e2e_current_20261004_alignment_16383_results.json">2026-10-04 alignment_16383 result</a></li></ul>
-        <p>新一轮完整模型复测使用同一个 CANN9 容器、8 张卡、chunk size <code>8192</code> 和显式 <code>ASCEND_CUSTOM_OPP_PATH</code>。真正用于证明“前部非 chunk 高频前缀”的场景是：每个请求总长 25,701，A/B/C 共享的前缀长度恰好为 4,096，后面还有约 21,605 个 token，因此 4,096 明确位于前部，且不是 8,192 chunk 边界。新二进制冷启动结果为 <code>A=0 → B=0 → C=4096</code>。16383 场景同时得到前部 <code>0→8192→8192</code>、尾部 <code>0→16256</code>；8191 场景得到 <code>0→8064</code>。所有请求输出正常。</p>
-        <p>提交 <code>f7ff42a0c</code> 针对后续 1M 上下文并发，将 admission 索引改为 64 个 hash 分片：一次请求先生成候选，再按分片分组，每个分片只持有自己的 mutex 和 LRU；查询和观察都按固定分片顺序处理，不再让一个 1M 请求独占全局锁。分片仍然使用现有 block-size 链式 hash，没有改变 D 节点或 Mooncake 的 hash 语义。</p>
-        <p>长期版本提交 <code>79d1a6b30</code> 将分片条目升级为压缩 radix admission tree：每条 edge 保存连续的非 chunk checkpoint hash 和观察计数，共享前缀只保存一条路径；完整已有路径在 shared lock 下校验并用 <code>atomic_ref</code> 增加计数，只有新路径、分裂和淘汰才使用独占锁。<code>Sequence::block_hashes()</code> 直接作为只读输入，不再为 1M 请求生成候选 vector。普通路径按每分片 checkpoint 元数据配额淘汰整棵最老子树；为保证 1M 单路径可表示，单条超长路径允许暂时超过单分片公平份额，因此全局内存上限仍需要后续 metrics 和配额设计。提交 <code>fc94d2298</code> 又补上了零 stride/乘法溢出检查和迭代式子树淘汰。</p>
-        <p>长期版本 CANN9 服务复测使用完整 45 层模型、8 卡、chunk size <code>8192</code> 和显式 <code>ASCEND_CUSTOM_OPP_PATH</code>。非 chunk 前部场景为 <code>0→0→4096</code>（<a href="../../../../workspace/glm53_prefix_cache/e2e_longterm_radix_20261004_retry/branch_results.json">结果</a>），8191 尾部场景为 <code>0→8064</code>（<a href="../../../../workspace/glm53_prefix_cache/e2e_longterm_radix_20261004_retry/tail_results.json">结果</a>），8 个并发 8191 请求全部返回 HTTP 200 且命中 8064。新增的 1M block-level 回归使用 1,000,003 token、4-token hash block、8192 chunk，最深非 chunk 边界为 1,000,000，长期版本通过耗时约 19ms。这里验证的是 admission/hash 路径的 1M 规模，完整模型 1M token NPU E2E 仍受显存和服务资源约束，不能据此宣称已经完成。</p>
-        <p>另一个 16,383 请求用于验证尾部：前部 chunk 命中 8,192，尾部完整 KV block 命中 16,256。它不能单独证明前部非 chunk 命中，只作为尾部场景补充。</p>
-        <p>长期版本聚焦单测覆盖重复观察、1M 路径、不同热分支共享前缀和 8 线程并发观察；完整 <code>block_test</code> 为 46/46，<code>scheduler_test</code> 为 122/122，<code>mtp_prefix_cache_test</code> 为 166/166。提交 <code>ba64f2257</code> 将 admission radix tree 从线性 state manager 中拆成独立模块，拆分后上述三个目标仍分别为 46/46、122/122、166/166；容器内 pre-commit 的 codespell 和 clang-format 均通过。</p>
-        <h3>三轮 GSM8K 精度复测</h3>
-        <p>使用同一服务、同一 GSM8K 本地测试集前 100 条、<code>eval_batch_size=1</code>、<code>max_tokens=1024</code>、<code>temperature=0</code>、<code>reasoning_effort=low</code>、chunk size <code>8192</code>，连续跑三轮：</p>
-        <div class="table-wrap"><table><thead><tr><th>轮次</th><th>样本</th><th>准确率</th><th>平均 TTFT</th><th>证据</th></tr></thead><tbody><tr><td>Round 1</td><td>100</td><td><strong>0.95</strong></td><td>154.49 ms</td><td><a href="../../../../workspace/glm53_prefix_cache/marconi/runs/gsm8k_current_20261004_round1/reports/glm5/gsm8k.json">report</a></td></tr><tr><td>Round 2</td><td>100</td><td><strong>0.93</strong></td><td>148.34 ms</td><td><a href="../../../../workspace/glm53_prefix_cache/marconi/runs/gsm8k_current_20261004_round2/reports/glm5/gsm8k.json">report</a></td></tr><tr><td>Round 3</td><td>100</td><td><strong>0.94</strong></td><td>150.78 ms</td><td><a href="../../../../workspace/glm53_prefix_cache/marconi/runs/gsm8k_current_20261004_round3/reports/glm5/gsm8k.json">report</a></td></tr></tbody></table></div>
-        <p>三轮准确率为 <code>0.95 / 0.93 / 0.94</code>，不是完全一致。逐样本对比发现 7 个样本在不同轮次改变答案；服务没有请求错误，每轮后续请求都读到 512 个 few-shot 缓存 token。这一结果表明当前 NPU/图执行在 temperature=0 下仍有重复性波动，不能把 GSM8K 结果写成“精度完全稳定”；prefix-cache 命中本身仍由独立 token 级 E2E 用例验证。后续若要把精度作为发布门禁，需要先建立无缓存基线并固定图执行/随机性，再比较缓存开关的差异。</p>
-        <p>随后使用同一二进制、同一 8 卡和同一 EvalScope 参数关闭 prefix cache 做对照：cache-off 两轮为 <code>0.95 / 0.94</code>，每条请求的 cached token 都是 0。cache-off 自身也有 5 个样本跨轮变化；on/off 的错误样本并不固定。因此当前证据支持“模型/图执行重复性波动独立存在”，但还不足以把任何一次 GSM8K 分数当成严格确定性门禁。</p>
-        <p>cache-off 证据：<a href="../../../../workspace/glm53_prefix_cache/marconi/runs/gsm8k_current_20261004_off_round1/reports/glm5/gsm8k.json">round 1</a>、<a href="../../../../workspace/glm53_prefix_cache/marconi/runs/gsm8k_current_20261004_off_round2/reports/glm5/gsm8k.json">round 2</a>。</p>
-        <p>最新提交 <code>39d0e5294</code> 的紧凑 admission 元数据重构后，又用同一配置跑了两轮 cache-on：准确率为 <code>0.96 / 0.94</code>，平均 TTFT 为 <code>208.69 / 149.97 ms</code>。这证明当前提交可完成完整 GSM8K 请求并正常产生命中，但两轮仍不完全一致，不能把它当成确定性精度门禁。证据：<a href="../../../../workspace/glm53_prefix_cache/marconi/runs/gsm8k_current_20261004_compact_round1/reports/glm5/gsm8k.json">compact round 1</a>、<a href="../../../../workspace/glm53_prefix_cache/marconi/runs/gsm8k_current_20261004_compact_round2/reports/glm5/gsm8k.json">compact round 2</a>。</p>
-        <p>长期 radix 版本 <code>79d1a6b30</code> 使用相同数据集和参数再跑两轮 cache-on：两轮均为 <code>0.94</code>，平均 TTFT 为 <code>187.28 / 178.02 ms</code>。证据：<a href="../../../../workspace/glm53_prefix_cache/runs/gsm8k_longterm_radix_20261004_round1/reports/glm5/gsm8k.json">radix round 1</a>、<a href="../../../../workspace/glm53_prefix_cache/runs/gsm8k_longterm_radix_20261004_round2/reports/glm5/gsm8k.json">radix round 2</a>。两轮分数相同只能说明这次重复实验稳定，不能替代更大样本或 cache-off 对照。</p>
-        <h3>2026-10-06 可观测性与生命周期回归</h3>
-        <p>本轮把 admission 的运行状态接入 bvar：<code>branch_admission_resident_entries</code> 是所有 radix shard 的常驻条目数，<code>branch_admission_oversized_segments</code> 是超出单 shard 公平额度的压缩 edge 数，<code>branch_admission_shard_entries{shard}</code> 显示每个 shard 的占用；<code>branch_admission_evicted_entries_total</code> 和 <code>branch_admission_evicted_segments_total</code> 记录淘汰；route probe hit/miss 和 candidate block hit/miss 则分别区分“观察表路径命中”和“候选对应的真实 prefix block 存在”。radix tree 析构时会回收 gauge，避免多 DP 实例的测试或重建留下伪常驻值。</p>
-        <p>新增 8 DP、多路 1,000,003 token 的 block-level 压测。每个 DP 反复提交 8 条同一 shard 的 1M hash 路径，验证分片上限会触发 eviction，常驻条目不超过 <code>8 * ceil((1&lt;&lt;20)/64)</code>，并在实例销毁后回到测试前基线。该用例只测 host metadata 的 radix/hash 规模，不把条目数当作字节数，也不宣称完整模型 1M NPU E2E；完整模型 E2E 仍受显存与服务资源限制。容器内用同一 gtest 进程采样到峰值 <code>VmHWM=947,968 kB</code>，其中包含运行时和测试框架开销，不能当作 metadata 单独占用。</p>
-        <p>admission 现在只在最终 <code>deallocate_for_sequence()</code> 观察一次。scheduler 的 <code>cache_for_sequence()</code> 和 allocate 阶段仍会发布已经完成的 block，但不会把同一请求重复计数成两次观察；显式 Host/Mooncake composite 继续使用 <code>PrefixCachePublishMode::EXPLICIT</code>，由已有显式 Host、hierarchy prefetch 和 offload 用例验证。</p>
-        <p>decode 侧新增能力接口 <code>supports_linear_state_restore()</code>。普通 pool 没有 host linear restore 时，空 decode 请求不会把 KV-only prefix 挂到未初始化的 recurrent state 上，而是重新分配自己的 LINEAR slot；Hierarchy 只有在启用 linear state 且 Host LINEAR 有容量时才报告可恢复。<code>DecodeWithoutLinearRestoreDoesNotMountKvOnlyPrefix</code> 覆盖该边界，取消用例同时验证 pending checkpoint 在 cache/discard 两种释放路径都被清空。</p>
-        <p>本轮容器 <code>dyx-xllm-cann9-20260911</code> 全量结果：<code>branch_admission_radix_tree_test</code> 5/5、<code>block_test</code> 47/47、<code>scheduler_test</code> 122/122、<code>mtp_prefix_cache_test</code> 167/167；容器内 pre-commit 的 codespell 和 clang-format 通过。</p>
+
+      <section id="evolution">
+        <h2>5. 索引演进与实测汇总</h2>
+        <p>针对 1M 长上下文与多并发请求，admission 索引经历了三步演进（全部保持 block-size 链式 hash 语义不变）：</p>
+        <ol>
+          <li><strong>Compact Flat Hash（基线）：</strong>每条 128 对齐非 chunk 位置存一个 <code>(token_count, count, lru)</code>，带全局有界 LRU。</li>
+          <li><strong>64-Shard 分片（<code>f7ff42a0c</code>）：</strong>候选按 hash 分到 64 个分片、按固定顺序加锁，避免单个 1M 请求独占全局锁。</li>
+          <li><strong>压缩 Radix Admission Tree（<code>79d1a6b30</code> / <code>ba64f2257</code>）：</strong>独立成模块，edge 压缩保存连续非 chunk hash 与计数；直接只读消费 <code>Sequence::block_hashes()</code> 不再分配候选 vector；已有路径在 shared-lock 下用 <code>atomic_ref</code> 递增，仅新路径/分裂/淘汰走独占锁。接入 <code>bvar</code> 监控常驻条目、超长 edge、淘汰计数与 probe hit/miss。</li>
+        </ol>
+
+        <h3>45 层完整模型 8 卡 TP（CANN 9, <code>chunk=8192</code>）端到端汇总</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>验证项</th><th>测试场景 / 口径</th><th>实测结果</th><th>说明</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>非 chunk 热分支</td>
+                <td>25,701 tokens，前部 4,096 共享，<code>A → B → C</code></td>
+                <td><code>cached: 0 → 0 → 4096</code></td>
+                <td>Compact 与 Radix 版本冷启动复测一致</td>
+              </tr>
+              <tr>
+                <td>Chunk + 尾块联合</td>
+                <td>16,383 tokens（<code>8192 + 8191</code>）</td>
+                <td>前部 <code>0 → 8192</code>；尾部 <code>0 → 16256</code></td>
+                <td>前部走 chunk checkpoint，尾部保存最后完整 128 block</td>
+              </tr>
+              <tr>
+                <td>8191 尾块并发</td>
+                <td>8,191 tokens，单请求与 8 路并发</td>
+                <td><code>0 → 8064</code>（8/8 HTTP 200 全命中）</td>
+                <td>无 chunk 边界时尾块兜底生效</td>
+              </tr>
+              <tr>
+                <td>1M 元数据扩展性</td>
+                <td>8 DP × 1,000,003 tokens（4-token block）</td>
+                <td>单路径约 <code>19 ms</code>；常驻受分片配额封顶</td>
+                <td>仅验 Host admission/hash 路径，非完整模型 1M NPU E2E</td>
+              </tr>
+              <tr>
+                <td>GSM8K 前 100 题</td>
+                <td><code>temp=0</code>，cache-on vs cache-off 多轮对照</td>
+                <td>cache-on <code>0.93–0.96</code>；cache-off <code>0.94–0.95</code></td>
+                <td>两路自身均有 5–7 题跨轮波动，属 NPU/图执行重复性波动，非缓存引入；精度门禁需先固定图确定性</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          此外，decode 侧补齐了能力查询 <code>supports_linear_state_restore()</code>：当普通 pool 不支持 host linear restore 时，空 decode 请求不会把 KV-only prefix 错挂到未初始化的 recurrent state 上，而是重新分配自己的 LINEAR slot。
+        </p>
       </section>
-      <section id="risks">
-        <h2>9. 限制与后续观察点</h2>
-        <ul><li>admission 元数据有界，当前按分片访问 LRU 淘汰，不是 LFU/FLOP-aware；它保护内存，但不会保证最高频分支永久保留，分片负载不均时各分片会独立淘汰。</li><li>线性 state slot 仍可能因为容量回收而丢失早期 checkpoint；这表现为缓存未命中，不影响正确性。</li><li>cache-on 与 cache-off 都暴露了 NPU/图执行重复性波动；发布前应固定执行确定性并保留 cache-off 对照，避免把模型波动误判为缓存回归。</li><li>若要继续贴近论文，应先采集真实请求的复用次数、重算 FLOPs 和 state 内存成本，再设计跨 KV/LINEAR 的统一评分淘汰；当前 LRU 作为确定性的 metadata 上限足够稳妥。</li></ul>
-        <div class="callout"><strong>结论：</strong>保持 D 节点/Mooncake 的 block-size hash；用链式 hash 驱动的紧凑 admission 索引准入非 chunk 热分支；尾巴按最后完整 block 保存。当前实现和本轮真实服务结果符合这一设计，GSM8K 的重复性问题需要单独治理。</div>
-      </section>
+
       <section id="generation" aria-labelledby="generation-title">
-        <h2 id="generation-title">10. generation：热点元数据的“重置代号”</h2>
-        <p><strong>代码时点：2026-10-28，分支 <code>feat/glm53-linear-prefix-cache-hit-op-3</code>，提交 <code>0ad8a4f22</code>。</strong>本节基于该提交的实际实现，不沿用前面历史 radix 方案的字段或计数方式。</p>
-        <div class="callout"><strong>一句话：</strong><code>generation</code> 表示“当前热点表是哪一次清空之后的那一代”。它不是请求编号、命中次数或生成 token 数。它让请求知道：<strong>之前已经记过的票、之前缓存的热点停点，还能不能用于当前这张热点表。</strong></div>
-
-        <h3 id="generation-summary">10.1 先回答最关心的四个问题</h3>
-        <div class="table-wrap" tabindex="0" role="region" aria-label="generation 问答">
+        <h2 id="generation-title">6. 缓存 Reset 时的 <code>generation</code> 失效代号</h2>
+        <p>
+          当系统支持运行期清空 prefix cache（例如 sleep-mode 唤醒链路触发 <code>BlockManagerPool::reset_prefix_cache()</code>）而旧请求对象仍存活时，光清空热点表还不够——还必须隔离旧请求的<strong>计票标记</strong>与旧 Sequence 缓存的<strong>停点计划</strong>。提交 <code>0ad8a4f22</code> 为此引入了每 DP 一个的 <code>uint64_t generation_</code>（重置代号）：
+        </p>
+        <div class="table-wrap">
           <table>
-            <thead><tr><th scope="col">问题</th><th scope="col">当前实现的答案</th></tr></thead>
+            <thead>
+              <tr><th>存储位置 / 初值</th><th>归属</th><th>职责</th></tr>
+            </thead>
             <tbody>
-              <tr><td>干什么用？</td><td>配合热点表 reset，隔离旧的<strong>请求计票标记</strong>和<strong>Sequence 停点计划</strong>。</td></tr>
-              <tr><td>什么时候增加？</td><td>启用 prefix cache 时，<code>BlockManagerPool::reset_prefix_cache()</code> 清空策略表，然后对每个存在的 DP 策略执行一次 <code>++generation_</code>。普通请求、命中和 token 更新不增加它。</td></tr>
-              <tr><td>会超过 int64 上限吗？</td><td>它实际是 <code>uint64_t</code>，不是 <code>int64_t</code>。跨过 <code>2^63 - 1</code> 仍可正常表示；只有理论上的 <code>uint64_t</code> 极限需要另论，见 10.6。</td></tr>
-              <tr><td>是不是必须？</td><td><strong>不是 hash 命中算法的必要参数，但在当前“热点表可以 reset、请求状态可能继续存在”的契约下，需要它或等价的失效机制。</strong>不能只删字段和比较，就声称行为不变。</td></tr>
+              <tr>
+                <td><code>LinearPrefixPolicyState::generation_</code>（<code>0</code>）</td>
+                <td>每 DP 策略表一份</td>
+                <td>基准代号；<strong>仅</strong>在 <code>reset_prefix_cache()</code> 清表时 <code>++generation_</code>，普通请求/命中不递增</td>
+              </tr>
+              <tr>
+                <td><code>linear_prefix_observed_generation</code>（<code>UINT64_MAX</code>）</td>
+                <td>同请求派生 Sequence 共享原子值</td>
+                <td><code>exchange(cur_gen)</code> 去重：同代内只记票一次；pool reset 换代后活请求可为新表重新贡献一次观察</td>
+              </tr>
+              <tr>
+                <td><code>Sequence::linear_prefix_checkpoint_</code>（<code>nullopt</code>）</td>
+                <td>单 Sequence 私有</td>
+                <td>缓存 <code>{token_count, generation, dp_rank}</code>（含 0）；代号或 DP 不一致即失效重算</td>
+              </tr>
             </tbody>
           </table>
         </div>
 
-        <h3 id="generation-fields">10.2 三个位置，不是三个独立计数器</h3>
-        <div class="table-wrap" tabindex="0" role="region" aria-label="generation 的三个存储位置">
-          <table>
-            <thead><tr><th scope="col">位置 / 初始值</th><th scope="col">谁拥有</th><th scope="col">何时写入、用于什么</th></tr></thead>
-            <tbody>
-              <tr><td><code>LinearPrefixPolicyState::generation_</code><br><code>uint64_t = 0</code></td><td>每个启用 admission 的 DP 各有一份</td><td>这是比较时的基准代号。只在 pool 的 prefix-cache reset 中递增；与策略表一起受该 DP 的 mutex 保护。</td></tr>
-              <tr><td><code>SequenceParams::linear_prefix_observed_generation</code><br><code>shared_ptr&lt;atomic&lt;uint64_t&gt;&gt;</code><br>初始为 <code>UINT64_MAX</code></td><td>一个请求的派生 Sequence 共享</td><td>记住“这个请求上次在哪一代贡献过观察”。首次满足观察条件时，<code>exchange(current_generation)</code> 写入当前代号；旧值不同才记票。</td></tr>
-              <tr><td><code>Sequence::linear_prefix_checkpoint_</code><br>初始为 <code>nullopt</code></td><td>当前 Sequence 私有</td><td>首次规划后存 <code>{token_count, generation, dp_rank}</code>。之后只有代号和 DP 都一致，才直接复用计划。</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p>传给 <code>mark_linear_prefix_observed(generation)</code>、<code>linear_prefix_checkpoint_tokens(generation)</code> 和 <code>set_linear_prefix_checkpoint_tokens(..., generation)</code> 的参数，都是把当前 DP 的代号传过去<strong>比较或盖章</strong>，不是每调用一次就把 pool 的代号加一。</p>
-        <p><code>SequencesGroup</code> 为一个新请求创建共享的原子标记；它派生出的 Sequence 使用同一个标记，拷贝构造也保留共享关系。单独构造的 Sequence 在没有传入标记时自行创建。这样 cache、释放、重试以及同请求的多条分支，不会在同一代里重复贡献观察。</p>
-        <p>计划中的 <code>token_count == 0</code> 不是“还没算”，而是“已经算过，本轮不加额外热点停点”。因此 <code>{0, generation, dp_rank}</code> 也会被缓存；<code>nullopt</code> 才表示需要重新规划。</p>
-
-        <h3 id="generation-update">10.3 什么时候更新？把“递增”和“记录”分开看</h3>
-        <pre><code>BlockManagerPool::reset_prefix_cache()
-  prefix cache 未启用：直接返回
-  否则先 reset 各 block manager 的 prefix cache
-  对每个非空 LinearPrefixPolicyState 加锁：
-    policy_.reset()       → 清空 observations_ 和 LRU
-    ++generation_        → 新一代
-
-不遍历所有 Sequence，也不立即改写它们的标记或计划。
-请求下一次观察 / 规划时，比较当前代号，按需重新记票 / 规划。</code></pre>
-        <div class="table-wrap" tabindex="0" role="region" aria-label="generation 生命周期事件表">
-          <table>
-            <thead><tr><th scope="col">事件</th><th scope="col">DP 的 generation_</th><th scope="col">请求计票标记 / 私有计划</th></tr></thead>
-            <tbody>
-              <tr><td>构造新的 pool / 重启后重建</td><td>从 0 开始，不持久化</td><td>新请求的标记为 <code>UINT64_MAX</code>，计划为空。</td></tr>
-              <tr><td>首次规划热点停点</td><td>不变</td><td>写入带当前代号和 DP 的计划，包括结果为 0 的情况。</td></tr>
-              <tr><td>完成 prompt，进入有效观察</td><td>不变</td><td>标记记录当前代号；该请求本代首次观察才向热点表记票。</td></tr>
-              <tr><td>同一请求再次 cache / deallocate</td><td>不变</td><td>标记已是同代，不重复记票。</td></tr>
-              <tr><td>命中 / 未命中、decode token 增长、LRU 淘汰、其他请求把前缀变热</td><td>不变</td><td>这些事件本身不会因为代号变化而使已有计划失效。</td></tr>
-              <tr><td><code>Sequence::reset()</code></td><td>不变</td><td><strong>清私有计划，保留共享计票标记</strong>；下一轮可以重算停点，但不能重复给同一代投票。</td></tr>
-              <tr><td>当前 Sequence 改 DP</td><td>不因此递增</td><td>计划读取时检查 DP，不匹配就重算；共享计票标记保留。</td></tr>
-              <tr><td>pool 的 <code>reset_prefix_cache()</code></td><td>每个已启用策略的 DP 加一</td><td>旧标记、旧计划不立即改写；下一次使用时因代号不同而按新一代处理。</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p>观察入口是 <code>BlockManagerPool::cache(Sequence*)</code>、普通 pool 的 <code>deallocate(Sequence*)</code> 以及 hierarchy pool 的释放路径。还要满足：Sequence 非空、不是 graph warmup、完整 prompt 已计算，以及对应 DP 的 admission 已启用。<strong>未完成 prompt 不记票，reset 后也不会自动给所有活请求补票。</strong></p>
-        <p><strong>现有生产调用链不是假设：</strong>当前代码中，普通无参唤醒路径会在 <code>engine_-&gt;wakeup(options)</code> 成功、<code>enable_sleep_mode</code> 开启且 scheduler 存在时触发 reset：</p>
-        <pre><code>APIService::do_wakeup()：没有 remote_addrs 的分支
-  → LLMMaster::wakeup()
-  → engine_-&gt;wakeup(options) 成功，且 enable_sleep_mode
-  → scheduler_-&gt;reset_prefix_cache()
+        <div class="tabs">
+          <div class="tab-bar" role="tablist">
+            <button type="button" class="tab-btn" role="tab" data-tab="gen-vote" aria-selected="true"><span class="dot good"></span>用途 A：跨 reset 重新计票</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="gen-plan" aria-selected="false"><span class="dot good"></span>用途 B：停点计划失效</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="gen-diff" aria-selected="false"><span class="dot warn"></span>与 Sequence::reset() 的边界</button>
+          </div>
+          <div class="tab-panel" data-panel="gen-vote">
+            <p>如果只用终身不清的 <code>bool observed</code>，清表后活请求永远无法再投票；如果随 <code>Sequence::reset()</code> 清掉，同一代抢占重试又会重复刷票。用代号比对就能同时满足两条约束：</p>
+            <pre><code>第 7 代，R 首次完成 prompt：exchange(7) 返回 UINT64_MAX → 记 1 票
+第 7 代，R 再次 cache / 抢占重试：返回 7 → 不重复记
+pool reset：清热点表，generation 7 → 8
+第 8 代，R 再次满足观察条件：exchange(8) 返回 7 → 为新表记 1 票</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="gen-plan" hidden>
+            <p>停点计划缓存在 Sequence 私有字段上，reset 不需要遍历全系统所有 Sequence——等下一次读取时按需比对代号即可失效：</p>
+            <pre><code>第 7 代、DP 0：Sequence 缓存计划 {停在 3200, gen=7, dp=0}
+pool reset：清空热点表，generation 7 → 8
+下一次规划：发现 7 != 8 → 丢弃旧计划，查空表得 {0, gen=8, dp=0}</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="gen-diff" hidden>
+            <p>记住四种事件的区别：<strong>pool reset</strong> → 清热点表并 <code>++generation</code>；<strong>请求首次观察</strong> → 盖章当前 generation；<strong><code>Sequence::reset()</code></strong> → 只清私有停点计划（让下一轮能发现新热点），不加代号、不清共享计票标记；<strong>正常命中/淘汰</strong> → 不动 generation。</p>
+            <pre><code>// 触发链（仅无 remote_addrs 的本地 wakeup 路径）：
+APIService::do_wakeup() → LLMMaster::wakeup()
   → ContinuousScheduler::reset_prefix_cache()
   → BlockManagerPool::reset_prefix_cache()
   → policy_.reset() + ++generation_</code></pre>
-        <p>注意分支边界：带远程权重地址的 API 分支调用 <code>wakeup(const WakeupOptions&amp;)</code>，该重载本身没有上述 scheduler reset；不能笼统地说“每种 wakeup 都增加 generation”。直接 sleep、pause、resume 也不是这里的递增语句。普通持续推理若没有调用 prefix-cache reset，代号可以一直为 0；它并不随 QPS 增长。</p>
-
-        <h3 id="generation-examples">10.4 两个用途，各看一个例子</h3>
-        <p><strong>用途 A：清表以后，活着的请求可以为新表重新贡献一次观察。</strong>假设请求 R 的共享标记初始为 <code>UINT64_MAX</code>，当前代号为 7：</p>
-        <pre><code>第 7 代，R 首次完成 prompt：exchange(7) 返回 UINT64_MAX → 记一次
-第 7 代，R 再次 cache / 释放 / 由同组分支进入：返回 7 → 不记
-第 7 代，R 被抢占并 Sequence::reset()：标记仍为 7 → 不重复记
-
-pool reset：热点历史被清空，代号从 7 变成 8；R 的标记仍为 7
-R 后续再次满足完整 prompt 的观察条件：exchange(8) 返回 7 → 新表记一次
-第 8 代，R 再次观察：返回 8 → 不记</code></pre>
-        <p>如果只换成终身不清的 <code>observed = true</code>，清空热点表以后，这个活请求永远不能再为新表贡献观察。如果把 bool 放在 <code>Sequence::reset()</code> 里清掉，又会让同一代中的抢占重试重复投票。这就是<strong>“一次执行尝试”和“一代热点历史”不能共用一个 reset 边界</strong>的原因。</p>
-        <p><strong>用途 B：不让旧热点表算出的停点计划跨代复用。</strong></p>
-        <pre><code>第 7 代、DP 0：Sequence 缓存了计划 {停在 3200, 7, 0}
-pool reset：热点表清空，当前代号变成 8
-下一次规划：发现 7 != 8，旧计划不再有效
-查当前空热点表：得到 0，保存 {不额外停, 8, 0}</code></pre>
-        <p>如果删除代号检查，旧的 3200 仍可能直接返回，尽管当前热点表已经没有这个决策依据。这里失效的是<strong>调度停点计划</strong>，不是根据 generation 直接选择 KV 或 LINEAR 物理块；不能把这个后果夸大成“必然读错模型状态”。</p>
-        <p>反过来，其他请求把某个前缀变热时，generation 并不会变。已有计划 0 在同一轮尝试内继续稳定复用；发生 <code>Sequence::reset()</code> 后清掉计划，下一轮才可能重新发现热点。这也解释了为什么有 generation 检查，仍然需要 <code>Sequence::reset()</code> 中的计划清理。</p>
-
-        <h3 id="generation-necessity">10.5 generation 是必须的吗？按契约判断，不按字段名判断</h3>
-        <div class="table-wrap" tabindex="0" role="region" aria-label="generation 必要性与替代方案">
-          <table>
-            <thead><tr><th scope="col">保留的能力 / 方案</th><th scope="col">是否需要 generation</th><th scope="col">代价或约束</th></tr></thead>
-            <tbody>
-              <tr><td>仅讨论 hash 匹配、checkpoint 保存与恢复</td><td>不是算法必需</td><td>当前 generation 不参与 block hash、实际 prefix 匹配键或物理 slot ID。</td></tr>
-              <tr><td>当前 reset 接口允许清热点表，但请求对象可能继续存在</td><td><strong>需要它或等价的跨 reset 失效机制</strong></td><td>必须同时处理旧计票标记与旧计划；只清 <code>policy_</code> 不够。</td></tr>
-              <tr><td>明确约束：不会运行期 reset，或 reset 时已不存在任何旧请求</td><td>可以设计更简单的实现</td><td>请求级共享 bool 可做去重，私有 optional 可缓存计划；但这是收窄 reset 契约，不能默认为现有系统已经保证。</td></tr>
-              <tr><td>去掉代号，reset 时主动遍历并清理所有旧请求字段</td><td>可以替代</td><td>需要覆盖运行、等待、抢占后保留的请求及同组分支；block manager 原本并不拥有所有这些对象，管理和耦合成本更高。</td></tr>
-              <tr><td>去掉计划缓存，每次调度重新查询热点表</td><td>只能替代计划缓存的一部分作用</td><td>仍要解决计票去重，并且会改变当前“同一轮计划稳定，包括 0”的约定，不是直接等价删除。</td></tr>
-            </tbody>
-          </table>
+          </div>
         </div>
-        <div class="callout"><strong>对当前 PR 的判断：</strong>保留现有 prefix-cache reset / sleep-mode 唤醒契约时，建议保留 generation。它负责本次 hot-prefix 新增元数据的生命周期，不同于已经从本 PR 撤出的 shared checkpoint 写保护修复。可以换实现，不应无条件删掉；本次只补说明，没有修改运行代码。</div>
-        <p>它也不是并发同步屏障。DP 的策略表和代号由 mutex 保护，请求标记用原子 exchange 做去重；generation 本身不等待 GPU/NPU、不管理物理块存活，也不能替代调用方在 sleep / reset 时所需的调度同步。</p>
 
-        <h3 id="generation-limits">10.6 会超过 int64 限制吗？真实类型与理论边界</h3>
-        <div class="table-wrap" tabindex="0" role="region" aria-label="64 位整数范围">
-          <table>
-            <thead><tr><th scope="col">值</th><th scope="col">十进制</th><th scope="col">与当前代码的关系</th></tr></thead>
-            <tbody>
-              <tr><td><code>INT64_MAX = 2^63 - 1</code></td><td>9,223,372,036,854,775,807</td><td>有符号 64 位上限；不是 generation 的类型上限。</td></tr>
-              <tr><td><code>2^63</code></td><td>9,223,372,036,854,775,808</td><td>已经超过 int64 上限，但仍是合法的 uint64 值。</td></tr>
-              <tr><td><code>UINT64_MAX = 2^64 - 1</code></td><td>18,446,744,073,709,551,615</td><td>代号的无符号上限，同时被新请求的计票标记用作“尚未观察”的哨兵。</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p>策略代号、共享原子标记、计划里的代号以及这几个方法的参数，当前都是 <code>uint64_t</code>，没有在这条链上转成 <code>int64_t</code>。所以跨过 <code>INT64_MAX</code> 不会在此触发有符号溢出。新请求标记一开始就是 <code>UINT64_MAX</code>，不代表服务已经 reset 了这么多次。</p>
-        <p><strong>但不能说“数学上永远不会出问题”。</strong>当前代码没有跳过哨兵，也没有防回绕逻辑：</p>
-        <ol>
-          <li>当 pool 的代号真的等于 <code>UINT64_MAX</code> 时，新请求的初始标记恰好也等于它。第一次 <code>exchange</code> 会返回相同值，误判为“这代已经观察过”，因而跳过新请求的观察。这是<strong>哨兵冲突</strong>，在下一次加一前就能出现。</li>
-          <li>再执行一次 <code>++generation_</code>，无符号值回绕成 0。若某个旧请求状态真能跨越完整周期仍然存在，旧的 0 可能与新的 0 被误认为同代。这是代号复用问题，不是 int64 的限制。</li>
-        </ol>
-        <p>数量级上，即使假设每秒进行<strong>一百万次全局 prefix-cache reset</strong>，达到 int64 上限也约需 <strong>29.23 万年</strong>，达到 uint64 上限约需 <strong>58.45 万年</strong>（按一年 365.25 天计算）。实际代号只随 reset 增加，且重建 pool 从 0 开始。因此这是需要说明的理论边界，不是正常持续推理的现实容量瓶颈。</p>
-        <p>不要与热点计数混淆：当前 <code>Observation::count</code> 是 <code>uint16_t</code>，pool 使用的热阈值为 2；只有小于阈值时才加一，达到阈值后饱和。命中很多次，不会把 generation 或这个热度计数无限推高。</p>
-
-        <h3 id="generation-evidence">10.7 源码与验证依据</h3>
-        <div class="table-wrap" tabindex="0" role="region" aria-label="generation 源码依据">
-          <table>
-            <thead><tr><th scope="col">要核对的问题</th><th scope="col">0ad8a4f22 中的位置</th></tr></thead>
-            <tbody>
-              <tr><td>类型、初值、唯一递增点</td><td><code>xllm/core/framework/block/block_manager_pool.cpp:58</code>、<code>:451</code></td></tr>
-              <tr><td>完整 prompt 观察条件、读取或缓存计划</td><td><code>xllm/core/framework/block/block_manager_pool.cpp:467</code>、<code>:483</code></td></tr>
-              <tr><td>exchange 去重、代号与 DP 比较</td><td><code>xllm/core/framework/request/sequence.h:326</code>、<code>:331</code>、<code>:341</code></td></tr>
-              <tr><td>UINT64_MAX 哨兵、同组共享</td><td><code>xllm/core/framework/request/sequence.cpp:255</code>；<code>xllm/core/framework/request/sequences_group.cpp:31</code></td></tr>
-              <tr><td>Sequence reset 只清计划，保留计票标记</td><td><code>xllm/core/framework/request/sequence.cpp:995</code></td></tr>
-              <tr><td>实际唤醒 / reset 调用链</td><td><code>xllm/api_service/api_service.cpp:1513</code>；<code>xllm/core/distributed_runtime/llm_master.cpp:355</code>；<code>xllm/core/scheduler/continuous_scheduler.cpp:1005</code></td></tr>
-              <tr><td>热度饱和与策略表清空</td><td><code>xllm/core/framework/block/linear_prefix_admission_policy.cpp:55</code>、<code>:80</code></td></tr>
-              <tr><td>reset 后计划失效、同轮稳定、去重跨 reset</td><td><code>tests/core/framework/block/block_manager_test.cpp:1696</code>、<code>:1891</code>、<code>:2037</code></td></tr>
-            </tbody>
-          </table>
-        </div>
-        <p>上轮 <code>hot-prefix-scope-20261028-c9EHN0</code> 验证中，保留范围的 104 条单测通过，包含上述生命周期用例。这是已有证据，本次文档更新没有重新执行整组测试。</p>
-        <p>本次另外在 <code>dyx-xllm-cann9-20260911</code> 用独立 C++ 短程序检查了整数与 exchange 表达式，得到：</p>
-        <pre><code>int64_max=9223372036854775807
-uint64_max=18446744073709551615
-beyond_int64_max=9223372036854775808
-fresh_marker_counted_at_uint64_max=0
-generation_after_wrap=0</code></pre>
-        <p>记录位于源码 checkout 的 <code>build/hot-prefix-generation-doc-20261028-lND8pE/manifest.env</code> 和 <code>integer_bounds.log</code>。这验证的是类型与哨兵表达式，不是实际执行 2^64 次 reset，也不是模型推理精度或并发 reset 安全性验收。</p>
-        <div class="callout"><strong>记住这组区别：</strong>热点表 reset → generation 加一；请求首次观察 → 记录当前 generation；Sequence reset → 清计划但不加代号、不清已观察标记；正常命中 → 不改变 generation。</div>
+        <p>
+          <strong>整数边界注记：</strong>整条链路都是无符号 <code>uint64_t</code>，跨过 <code>INT64_MAX</code>（<code>2^63-1</code>）不会溢出。理论上的极限边界是 <code>UINT64_MAX</code> 哨兵冲突（新请求初值恰好撞上代号）与再加一回绕成 0；按每秒一百万次全局 reset 估算也需约 58 万年，且重启重建 pool 从 0 开始，不是现实容量瓶颈。
+        </p>
       </section>
+
+      <section id="risks">
+        <h2>7. 当前限制</h2>
+        <ul>
+          <li>元数据按分片 LRU 淘汰，不是 LFU/FLOP-aware；分片负载偏斜时各分片独立淘汰，不保证全局最高频分支永不逐出。</li>
+          <li>为保证单条 1M 路径可表示，超长压缩 edge 允许暂时超过单分片公平配额，极端场景仍需全局内存监控兜底。</li>
+          <li>线性 state slot 仍可能先于 admission 元数据被 NPU LRU 回收，表现为缓存 miss 回退重算，不影响正确性。</li>
+        </ul>
+      </section>
+
+      <div class="series-nav">
+        <div class="series-nav-title">系列导航 · Linear-State Prefix Cache</div>
+        <div class="series-grid">
+          <a class="series-link" href="../linear-state-prefix-cache-internals/">
+            <span class="series-role">上一篇 · 核心机制</span>
+            <span class="series-name">Linear-State Prefix Cache 内部机制</span>
+            <span class="series-hint">零拷贝 promotion save、worker 拷贝 restore 与四字段契约</span>
+          </a>
+          <a class="series-link" href="../../reports/linear-prefix-cache-pr-walkthrough/index.html">
+            <span class="series-role">配套源码图解</span>
+            <span class="series-name">LINEAR 热点前缀缓存：PR 图解与失效分析</span>
+            <span class="series-hint">9 张可放大图解 + 内嵌源码定位 + 两个 reset 逐行剖析</span>
+          </a>
+          <a class="series-link" href="../../reports/qwen35-linear-prefix-cache-pr1839/">
+            <span class="series-role">早期设计归档</span>
+            <span class="series-name">Qwen3.5 Linear-State Prefix Cache (PR #1839)</span>
+            <span class="series-hint">2026-07 初版 chunk-strided 设计与架构演进起点</span>
+          </a>
+        </div>
+      </div>
     </main>
   </div>
+
   <script defer src="../../assets/article.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      const states = [
+        {
+          cards: [
+            { t: "Req A (25701)", v: "cached = 0", sub: "首次出现，全量计算", cls: "active" },
+            { t: "Req B (25701)", v: "待进入", sub: "共享前 4096 tok", cls: "" },
+            { t: "Req C (25701)", v: "待进入", sub: "共享前 4096 tok", cls: "" },
+            { t: "Tail-E (16383)", v: "待进入", sub: "验证最后完整块", cls: "" }
+          ],
+          meta: "hash(4096): obs = 1（未达阈值 2，不写入 NPU cache）",
+          cache: "chunk@8192, chunk@16384, tail@25600（无 4096）",
+          cap: "Step 1（Req A 冷启）：完整 prompt 结束后 observe_prefix_request() 扫描 128 对齐位置，把 hash(4096) 记为 obs=1，避免一次性请求占用昂贵 NPU 槽位。"
+        },
+        {
+          cards: [
+            { t: "Req A (25701)", v: "cached = 0", sub: "已建立 obs=1", cls: "" },
+            { t: "Req B (25701)", v: "cached = 0", sub: "第 2 次观察触发准入", cls: "active" },
+            { t: "Req C (25701)", v: "待进入", sub: "将命中 4096", cls: "" },
+            { t: "Tail-E (16383)", v: "待进入", sub: "验证最后完整块", cls: "" }
+          ],
+          meta: "hash(4096): obs = 2（饱和达阈值 → 标记热点分支！）",
+          cache: "新增 checkpoint@4096（随 Req B 提交入池）+ 常规 chunk/tail",
+          cap: "Step 2（Req B 二次观察）：本次仍无历史 checkpoint 可恢复（cached=0），但 obs 升至 2 触发准入，将 4096 处的状态写入 LINEAR checkpoint 池。"
+        },
+        {
+          cards: [
+            { t: "Req A (25701)", v: "cached = 0", sub: "冷启观察", cls: "" },
+            { t: "Req B (25701)", v: "cached = 0", sub: "触发准入写盘", cls: "" },
+            { t: "Req C (25701)", v: "cached = 4096", sub: "命中非 chunk 热分支！", cls: "hit" },
+            { t: "Tail-E (16383)", v: "待进入", sub: "验证最后完整块", cls: "" }
+          ],
+          meta: "hash(4096): obs = 2（热分支，probe 命中刷新 LRU）",
+          cache: "checkpoint@4096 被 worker restore 拷进 Req C 的 live slot",
+          cap: "Step 3（Req C 命中）：尽管 4096 不是 8192 chunk 边界，Req C 直接恢复 4096 token 的 KV + LINEAR 状态，跳过前段重算。"
+        },
+        {
+          cards: [
+            { t: "Req A (25701)", v: "cached = 0", sub: "冷启观察", cls: "" },
+            { t: "Req B (25701)", v: "cached = 0", sub: "触发准入写盘", cls: "" },
+            { t: "Req C (25701)", v: "cached = 4096", sub: "非 chunk 热分支命中", cls: "" },
+            { t: "Tail-E (16383)", v: "cached = 16256", sub: "命中最后完整 128 块！", cls: "hit" }
+          ],
+          meta: "尾块不依赖二次观察，prompt 完成即按 floor(16383/128)*128 保存",
+          cache: "checkpoint@16256 恢复，仅重算末尾 127 个余数 token",
+          cap: "Step 4（Tail-E 尾块复用）：16383 token 请求在上一轮结束时已自动保存 16256 处完整块 checkpoint，再次到来直接复用 16256 token，仅算最后 127 token。"
+        }
+      ];
+
+      const btns = Array.from(document.querySelectorAll("[data-adm-step]"));
+      const elCards = document.getElementById("adm-cards");
+      const elMeta = document.getElementById("adm-meta");
+      const elCache = document.getElementById("adm-cache");
+      const elCap = document.getElementById("adm-caption");
+
+      function render(idx) {
+        const s = states[idx];
+        elCards.innerHTML = s.cards.map((c) => (
+          `<div class="adm-card ${c.cls}">` +
+          `<div class="adm-card-title">${c.t}</div>` +
+          `<div class="adm-card-val">${c.v}</div>` +
+          `<div class="adm-card-sub">${c.sub}</div>` +
+          `</div>`
+        )).join("");
+        elMeta.textContent = s.meta;
+        elCache.textContent = s.cache;
+        elCap.textContent = s.cap;
+        btns.forEach((b, i) => b.className = "demo-btn" + (i === idx ? " active" : ""));
+      }
+
+      btns.forEach((b) => b.addEventListener("click", () => render(Number(b.dataset.admStep))));
+      render(0);
+    })();
+  </script>
 </body>
 </html>

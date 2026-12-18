@@ -5,6 +5,34 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>xLLM KV Cache Block 管理架构 · xLLM Notes</title>
   <link rel="stylesheet" href="../../assets/theme.css">
+  <style>
+    .blk-pool {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 9px;
+      margin: 12px 0;
+    }
+    .blk-slot {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 10px 11px;
+      background: var(--bg);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      transition: all 0.16s ease;
+    }
+    .blk-slot.pad { background: var(--surface-alt); opacity: 0.72; }
+    .blk-slot.live { border-color: var(--accent); background: var(--accent-soft); }
+    .blk-slot.shared { border-color: var(--ok); background: var(--ok-soft); }
+    .blk-slot.cached { border-color: var(--terra-border); background: var(--terra-soft); }
+    .blk-slot.evicted { border-color: var(--danger); background: var(--danger-soft); }
+    .blk-top { display: flex; justify-content: space-between; font-weight: 700; color: var(--ink); margin-bottom: 4px; }
+    .blk-ref { font-size: 11px; padding: 0 6px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); color: var(--muted); }
+    .blk-owners { font-family: var(--font-sans); font-size: 11.5px; color: var(--ink-soft); line-height: 1.45; min-height: 32px; }
+    @media (max-width: 720px) {
+      .blk-pool { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+  </style>
 </head>
 <body>
   <div class="topbar">
@@ -25,6 +53,7 @@
         <span class="tag">Block Manager</span>
         <span class="tag">Prefix Cache</span>
         <span class="tag">内存管理</span>
+        <span class="tag">2026-07-08</span>
       </div>
     </header>
 
@@ -135,7 +164,24 @@ Block 析构 / 最后一个引用消失
                    Block(id=10, ref_count=2)
                       ▲
 PrefixCache entry ────┘</code></pre>
-        <p>sequence 结束后，它这边释放了，但 prefix cache 还拿着 block，物理 id 不能回收。只有 prefix cache 也 evict 之后 ref_count 归零，才真正 <code>free(id)</code>。</p>
+        <p>sequence 结束后，它这边释放了，但 prefix cache 还拿着 block，物理 id 不能回收。只有 prefix cache 也 evict 之后 ref_count 归零，才真正 <code>free(id)</code>。下面这个 8 槽位模拟器可以一步步看清 <code>deallocate()</code> 与 <code>free()</code> 的区别：</p>
+
+        <div class="demo-box" id="blk-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互模拟：物理 Block 池与 <code>ref_count</code> 生命周期 <span class="demo-badge">8 Slots</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn active" data-blk-step="0">0. 初始</button>
+              <button type="button" class="demo-btn" data-blk-step="1">1. Seq A 分配</button>
+              <button type="button" class="demo-btn" data-blk-step="2">2. Seq A 完结入 Cache</button>
+              <button type="button" class="demo-btn" data-blk-step="3">3. Seq B 共享命中</button>
+              <button type="button" class="demo-btn" data-blk-step="4">4. Seq C 触发 Evict</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="blk-pool" id="blk-pool"></div>
+          </div>
+          <div class="demo-caption" id="blk-caption"></div>
+        </div>
       </section>
 
       <section id="impl">
@@ -276,6 +322,9 @@ LinearStatePrefixCache 有 checkpoint: hash0, hash1,       hash3
 Composite: Sequence.kv_state().composite_blocks_  二维 vector&lt;vector&lt;Block&gt;&gt;
                                                    每个 sub-manager 一组</code></pre>
         <p>Composite 当前<strong>不支持 prefix cache</strong>：allocate 直接走 <code>allocate_for_sequence()</code>、deallocate 走 <code>deallocate_sequence()</code>、cache 跳过。</p>
+        <div class="callout">
+          <strong>演进注记：</strong>以上描述对应 2026-07 早期基线；后续为 Qwen3.5 / GLM-5.3 混合模型演进时，<code>CompositeBlockManager</code> 已扩展支持 KV + LINEAR 双 leaf 协同前缀缓存（详见 <a href="../../reports/qwen35-linear-prefix-cache-pr1839/">PR #1839</a> 与 <a href="../linear-state-prefix-cache-hot-branch/">非 Chunk 热分支与尾块缓存</a>）。
+        </div>
 
         <h3>9.3 SlidingWindowBlockManager：Composite 的子 manager</h3>
         <p>继承 <code>BlockManagerImpl</code>，自己分配就是复用父类。真正的 sliding-window 行为（释放超出窗口的旧 SWA blocks）在 <code>CompositeBlockManager::allocate_for_sequence()</code> 里处理。</p>
@@ -330,8 +379,119 @@ Composite: Sequence.kv_state().composite_blocks_  二维 vector&lt;vector&lt;Blo
             ├─ prefix cache 还持有: 物理 block 不回收
             └─ ref_count==0: Block::~Block() -> manager->free(id) -> id 回 free list</code></pre>
       </section>
+      <div class="series-nav">
+        <div class="series-nav-title">系列导航 · xLLM 运行时与前缀缓存</div>
+        <div class="series-grid">
+          <a class="series-link" href="../xllm-execution-pipeline/">
+            <span class="series-role">上一篇 · 执行主干</span>
+            <span class="series-name">xLLM NPU 推理执行主干</span>
+            <span class="series-hint">从 scheduler batch 到 prepare / forward / sample 全链</span>
+          </a>
+          <a class="series-link" href="../linear-state-prefix-cache-internals/">
+            <span class="series-role">下一篇 · 线性状态缓存</span>
+            <span class="series-name">Linear-State Prefix Cache 内部机制</span>
+            <span class="series-hint">recurrent state 为何不能照搬 refcount 零拷贝共享</span>
+          </a>
+          <a class="series-link" href="../linear-state-prefix-cache-hot-branch/">
+            <span class="series-role">演进篇 · 热分支准入</span>
+            <span class="series-name">Linear-State 非 Chunk 热分支与尾块缓存</span>
+            <span class="series-hint">block-size hash、两观察准入与 generation 重置代号</span>
+          </a>
+        </div>
+      </div>
     </main>
   </div>
   <script defer src="../../assets/article.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      const steps = [
+        {
+          slots: [
+            { id: 0, ref: "保留", cls: "pad", txt: "padding_block_（永不分配）" },
+            { id: 1, ref: "ref=0", cls: "", txt: "free_blocks_" },
+            { id: 2, ref: "ref=0", cls: "", txt: "free_blocks_" },
+            { id: 3, ref: "ref=0", cls: "", txt: "free_blocks_" },
+            { id: 4, ref: "ref=0", cls: "", txt: "free_blocks_" },
+            { id: 5, ref: "ref=0", cls: "", txt: "free_blocks_" },
+            { id: 6, ref: "ref=0", cls: "", txt: "free_blocks_" },
+            { id: 7, ref: "ref=0", cls: "", txt: "free_blocks_" }
+          ],
+          cap: "初始状态：BlockManagerImpl 保留 block id 0 作 padding，id 1..7 在 free_blocks_ 中待分配。"
+        },
+        {
+          slots: [
+            { id: 0, ref: "保留", cls: "pad", txt: "padding_block_" },
+            { id: 1, ref: "ref=1", cls: "live", txt: "Seq A [blk0]（系统提示）" },
+            { id: 2, ref: "ref=1", cls: "live", txt: "Seq A [blk1]（系统提示）" },
+            { id: 3, ref: "ref=1", cls: "live", txt: "Seq A [blk2]（用户提问）" },
+            { id: 4, ref: "ref=1", cls: "live", txt: "Seq A [blk3]（解码尾部）" },
+            { id: 5, ref: "ref=0", cls: "", txt: "free_blocks_" },
+            { id: 6, ref: "ref=0", cls: "", txt: "free_blocks_" },
+            { id: 7, ref: "ref=0", cls: "", txt: "free_blocks_" }
+          ],
+          cap: "Step 1：Seq A 申请 4 个物理块（id 1..4），每个 Block 句柄的 ref_count=1，由 Seq A 独占。"
+        },
+        {
+          slots: [
+            { id: 0, ref: "保留", cls: "pad", txt: "padding_block_" },
+            { id: 1, ref: "ref=1", cls: "cached", txt: "PrefixCache LRU（Seq A 已释放）" },
+            { id: 2, ref: "ref=1", cls: "cached", txt: "PrefixCache LRU（Seq A 已释放）" },
+            { id: 3, ref: "ref=1", cls: "cached", txt: "PrefixCache LRU（Seq A 已释放）" },
+            { id: 4, ref: "ref=0", cls: "", txt: "未满块未入缓存 → 已 free!" },
+            { id: 5, ref: "ref=0", cls: "", txt: "free_blocks_" },
+            { id: 6, ref: "ref=0", cls: "", txt: "free_blocks_" },
+            { id: 7, ref: "ref=0", cls: "", txt: "free_blocks_" }
+          ],
+          cap: "Step 2（核心区别）：Seq A 结束时先 cache() 把完整块 1..3 插入 PrefixCache（ref 1→2），再 deallocate + reset（ref 2→1）。只有未入缓存的块 4 归零触发 manager->free(4) 回到 free list！"
+        },
+        {
+          slots: [
+            { id: 0, ref: "保留", cls: "pad", txt: "padding_block_" },
+            { id: 1, ref: "ref=2", cls: "shared", txt: "Seq B + PrefixCache（零拷贝共享！）" },
+            { id: 2, ref: "ref=2", cls: "shared", txt: "Seq B + PrefixCache（零拷贝共享！）" },
+            { id: 3, ref: "ref=1", cls: "cached", txt: "PrefixCache LRU（无人使用，可逐出）" },
+            { id: 4, ref: "ref=1", cls: "live", txt: "Seq B 新分配 [blk2]" },
+            { id: 5, ref: "ref=1", cls: "live", txt: "Seq B 新分配 [blk3]" },
+            { id: 6, ref: "ref=0", cls: "", txt: "free_blocks_" },
+            { id: 7, ref: "ref=0", cls: "", txt: "free_blocks_" }
+          ],
+          cap: "Step 3：Seq B 命中前 2 块前缀，allocate_shared() 直接返回块 1、2 的句柄（ref 1→2，零拷贝），仅新分配块 4、5。"
+        },
+        {
+          slots: [
+            { id: 0, ref: "保留", cls: "pad", txt: "padding_block_" },
+            { id: 1, ref: "ref=2", cls: "shared", txt: "Seq B 使用中（跳过不可逐出！）" },
+            { id: 2, ref: "ref=2", cls: "shared", txt: "Seq B 使用中（跳过不可逐出！）" },
+            { id: 3, ref: "ref=1", cls: "evicted", txt: "LRU 逐出 → ref归零 free(3) → 分给 Seq C" },
+            { id: 4, ref: "ref=1", cls: "live", txt: "Seq B [blk2]" },
+            { id: 5, ref: "ref=1", cls: "live", txt: "Seq B [blk3]" },
+            { id: 6, ref: "ref=1", cls: "live", txt: "Seq C 新分配" },
+            { id: 7, ref: "ref=1", cls: "live", txt: "Seq C 新分配" }
+          ],
+          cap: "Step 4：Seq C 要 3 块但 free 只剩 2 块，触发 prefix_cache_->evict(1)：跳过 is_shared() 的块 1、2，删除块 3 的缓存句柄 → Block 析构 ref 1→0 → 回调 manager->free(3) 再分配给 Seq C。"
+        }
+      ];
+
+      const btns = Array.from(document.querySelectorAll("[data-blk-step]"));
+      const elPool = document.getElementById("blk-pool");
+      const elCap = document.getElementById("blk-caption");
+
+      function render(idx) {
+        const s = steps[idx];
+        elPool.innerHTML = s.slots.map((b) => (
+          `<div class="blk-slot ${b.cls}">` +
+          `<div class="blk-top"><span>block #${b.id}</span><span class="blk-ref">${b.ref}</span></div>` +
+          `<div class="blk-owners">${b.txt}</div>` +
+          `</div>`
+        )).join("");
+        elCap.textContent = s.cap;
+        btns.forEach((b, i) => b.className = "demo-btn" + (i === idx ? " active" : ""));
+      }
+
+      btns.forEach((b) => b.addEventListener("click", () => render(Number(b.dataset.blkStep))));
+      render(0);
+    })();
+  </script>
 </body>
 </html>

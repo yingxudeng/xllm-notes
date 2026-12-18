@@ -5,6 +5,31 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Linear-State Prefix Cache 内部机制 · xLLM Notes</title>
   <link rel="stylesheet" href="../../assets/theme.css">
+  <style>
+    .relay-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .relay-stage {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 11px 12px;
+      background: var(--bg);
+      transition: all 0.16s ease;
+    }
+    .relay-stage.born { border-color: var(--accent); background: var(--accent-soft); }
+    .relay-stage.read { border-color: var(--ok); background: var(--ok-soft); }
+    .relay-stage.write { border-color: var(--terra); background: var(--terra-soft); }
+    .relay-stage.idle { opacity: 0.52; }
+    .relay-head { font-family: var(--font-mono); font-size: 11.5px; font-weight: 700; color: var(--ink); }
+    .relay-owner { font-size: 11px; color: var(--muted); margin: 2px 0 7px; }
+    .relay-act { font-size: 12.5px; color: var(--ink); line-height: 1.5; min-height: 44px; }
+    @media (max-width: 760px) {
+      .relay-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+  </style>
 </head>
 <body>
   <div class="topbar">
@@ -25,6 +50,7 @@
         <span class="tag">GDN / Linear Attention</span>
         <span class="tag">Prefix Cache</span>
         <span class="tag">Recurrent State</span>
+        <span class="tag">2026-07-08</span>
       </div>
     </header>
 
@@ -313,8 +339,26 @@
       <section id="pipeline">
         <h2>7. 四阶段流水线：字段在哪一棒出生、哪一棒消费</h2>
         <p>
-          一个 step 内，这个结构体被四个阶段接力读写。<strong>hash 在最早一棒（build）就得填，那时 slot_id 还全是 -1</strong>——这是「hash 不能省」最直接的物理事实。
+          一个 step 内，这个结构体被四个阶段接力读写。<strong>hash 在最早一棒（build）就得填，那时 slot_id 还全是 -1</strong>——点选下方任意字段，直接看它在四棒里的出生与消费：
         </p>
+
+        <div class="demo-box" id="op-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互追踪：<code>LinearStateCacheOp</code> 字段接力图 <span class="demo-badge">4 Stages</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn active" data-op-field="restore_hash">restore_prefix_hash</button>
+              <button type="button" class="demo-btn" data-op-field="restore_src">restore_src_slot_id</button>
+              <button type="button" class="demo-btn" data-op-field="save_hash">save_prefix_hash</button>
+              <button type="button" class="demo-btn" data-op-field="save_dst">save_dst_slot_id</button>
+              <button type="button" class="demo-btn" data-op-field="live_id">linear_state_id</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="relay-grid" id="op-relay"></div>
+          </div>
+          <div class="demo-caption" id="op-caption"></div>
+        </div>
+
         <pre class="ascii"><code> 阶段① BUILD          阶段② RESOLVE        阶段③ FORWARD       阶段④ COMMIT
  scheduler/主线程      scheduler/主线程     worker/子进程       scheduler/主线程
  ──────────────────   ──────────────────  ────────────────    ──────────────────
@@ -351,8 +395,100 @@
           <code>hash</code> 是 scheduler 做内容寻址的查询键 / cache 键（build 阶段唯一能提供的信息，且兼任 restore/save 请求标志），<code>slot_id</code> 是 scheduler 用 hash 查表后回填、传给 worker 做物理拷贝的执行参数——因（hash）与果（slot_id）、逻辑层与物理层、调度主体与执行主体，缺一不可。真要精简，只有 <code>save_dst_slot_id</code> 像个可优化的 flag，但那和「用 slot id 取代 hash」是两回事。
         </p>
       </section>
+      <div class="series-nav">
+        <div class="series-nav-title">系列导航 · Linear-State Prefix Cache</div>
+        <div class="series-grid">
+          <a class="series-link" href="../kv-cache-block-management/">
+            <span class="series-role">上一篇 · 内存分层</span>
+            <span class="series-name">KV Cache Block 管理架构</span>
+            <span class="series-hint">SingleBlockManager 与物理槽位池基础设施</span>
+          </a>
+          <a class="series-link" href="../linear-state-prefix-cache-hot-branch/">
+            <span class="series-role">下一篇 · 热分支演进</span>
+            <span class="series-name">Linear-State 非 Chunk 热分支与尾块缓存</span>
+            <span class="series-hint">从稀疏 chunk 演进到 block-size hash、两观察准入与 generation</span>
+          </a>
+          <a class="series-link" href="../../reports/qwen35-linear-prefix-cache-pr1839/">
+            <span class="series-role">对应设计报告</span>
+            <span class="series-name">Qwen3.5 Linear-State Prefix Cache (PR #1839)</span>
+            <span class="series-hint">组件架构、并发 stream 归属与单测验证</span>
+          </a>
+        </div>
+      </div>
     </main>
   </div>
   <script defer src="../../assets/article.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      const fields = {
+        restore_hash: {
+          stages: [
+            { title: "① BUILD", owner: "Scheduler 主线程", cls: "born", act: "【出生】按 token_ids 计算前缀指纹；非零即代表“本行请求 restore”" },
+            { title: "② RESOLVE", owner: "Scheduler 主线程", cls: "read", act: "【查表】拿它调 match(hash) 查出历史 checkpoint 物理槽号" },
+            { title: "③ FORWARD", owner: "Worker 执行进程", cls: "read", act: "【判标志】非零且 src 无效 → 触发 COLD_START 强制清零" },
+            { title: "④ COMMIT", owner: "Scheduler 主线程", cls: "idle", act: "（本阶段不消费）" }
+          ],
+          cap: "restore_prefix_hash 是逻辑层的因：BUILD 阶段只知道 token 序列、不知道物理槽号，必须先填 hash 再由 RESOLVE 查表。"
+        },
+        restore_src: {
+          stages: [
+            { title: "① BUILD", owner: "Scheduler 主线程", cls: "idle", act: "初始为 -1（此时还不知道哪个物理槽存着这段前缀）" },
+            { title: "② RESOLVE", owner: "Scheduler 主线程", cls: "write", act: "【出生】match(hash) 命中后回填物理 checkpoint 槽号并 pin 住" },
+            { title: "③ FORWARD", owner: "Worker 执行进程", cls: "read", act: "【真拷贝】worker 跨所有 linear 层从 src_slot 拷入 linear_state_id" },
+            { title: "④ COMMIT", owner: "Scheduler 主线程", cls: "idle", act: "（步骤结束后释放临时 pin）" }
+          ],
+          cap: "restore_src_slot_id 是物理层的果：worker 不持有 hash→slot 映射表，只认 RESOLVE 解析好的整数槽号做跨层 device copy。"
+        },
+        save_hash: {
+          stages: [
+            { title: "① BUILD", owner: "Scheduler 主线程", cls: "born", act: "【出生】按块对齐前缀计算 cache key；非零即代表“希望本步 save”" },
+            { title: "② RESOLVE", owner: "Scheduler 主线程", cls: "read", act: "【去重查表】检查是否已在 cache 或同批重复，决定是否建 promotion" },
+            { title: "③ FORWARD", owner: "Worker 执行进程", cls: "idle", act: "（worker 不做 save 拷贝，仅辅助核对）" },
+            { title: "④ COMMIT", owner: "Scheduler 主线程", cls: "read", act: "【落盘键】insert_checkpoint(save_hash, 旧 live 槽) 写入缓存索引" }
+          ],
+          cap: "save_prefix_hash 既是意图标志又是最终缓存索引键；没有它，晋升的 slot 就无法被后续请求按内容寻址命中。"
+        },
+        save_dst: {
+          stages: [
+            { title: "① BUILD", owner: "Scheduler 主线程", cls: "idle", act: "初始为 -1（尚不知 RESOLVE 是否会放弃本次 save）" },
+            { title: "② RESOLVE", owner: "Scheduler 主线程", cls: "write", act: "【出生】预分配替补槽成功后，回填为旧 live 槽号（失败仍为 -1）" },
+            { title: "③ FORWARD", owner: "Worker 执行进程", cls: "read", act: "【标志位】worker 靠 >= 0 判断本步真有 promotion（不拷贝！）" },
+            { title: "④ COMMIT", owner: "Scheduler 主线程", cls: "read", act: "【零拷贝换手】move 出旧槽晋升 checkpoint，序列换持替补空槽并标冷" }
+          ],
+          cap: "save_dst_slot_id 是四字段里唯一带对称味的设计：命名虽叫 dst，但 save 零拷贝；它实际承载的是“RESOLVE 已批准 promotion”的决策信号。"
+        },
+        live_id: {
+          stages: [
+            { title: "① BUILD", owner: "Scheduler 主线程", cls: "born", act: "【出生】填入当前序列私有的 live slot id（运行态覆写目标）" },
+            { title: "② RESOLVE", owner: "Scheduler 主线程", cls: "read", act: "【校验】核对槽号合法，若 promote 则以此槽作为冻结对象" },
+            { title: "③ FORWARD", owner: "Worker 执行进程", cls: "write", act: "【覆写目标】先作为 restore 拷贝目的槽，再由 GDN kernel 原地更新" },
+            { title: "④ COMMIT", owner: "Scheduler 主线程", cls: "write", act: "【换手】若发生 promotion，此槽升格为 checkpoint，序列换拿新槽" }
+          ],
+          cap: "linear_state_id 贯穿全程：既是 restore 的目标槽、forward 原地覆写的私有槽，也是 promotion 换手时被冻结晋升的物理槽。"
+        }
+      };
+
+      const btns = Array.from(document.querySelectorAll("[data-op-field]"));
+      const elRelay = document.getElementById("op-relay");
+      const elCap = document.getElementById("op-caption");
+
+      function render(key) {
+        const f = fields[key];
+        elRelay.innerHTML = f.stages.map((s) => (
+          `<div class="relay-stage ${s.cls}">` +
+          `<div class="relay-head">${s.title}</div>` +
+          `<div class="relay-owner">${s.owner}</div>` +
+          `<div class="relay-act">${s.act}</div>` +
+          `</div>`
+        )).join("");
+        elCap.textContent = f.cap;
+        btns.forEach((b) => b.className = "demo-btn" + (b.dataset.opField === key ? " active" : ""));
+      }
+
+      btns.forEach((b) => b.addEventListener("click", () => render(b.dataset.opField)));
+      render("restore_hash");
+    })();
+  </script>
 </body>
 </html>

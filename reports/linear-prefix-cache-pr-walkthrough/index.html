@@ -27,7 +27,7 @@ dialog{padding:0;border:1px solid var(--line);border-radius:10px;width:min(1440p
     <header class="intro">
       <span class="eyebrow">CODE WALKTHROUGH · 2026-10-28</span>
       <h1>LINEAR 热点前缀缓存<br>把 PR 改动、调用链与状态关系讲清楚</h1>
-      <p class="subtitle">从“为什么要额外停一下”到“谁拥有 checkpoint、何时发布、何时失效”。包含本次 DP setter 调整，以及你刚才问的两个 reset 的作用与必要性。</p>
+      <p class="subtitle">从“为什么要额外停一下”到“谁拥有 checkpoint、何时发布、何时失效”。包含 DP setter 调整，以及两个 reset 的作用与必要性分析。</p>
       <div class="meta"><span class="tag">HEAD <code>bc6440e24</code></span><span class="tag">对比 <code>xllm_ai_xllm/main</code></span><span class="tag good">240 项单测通过</span><span class="tag">离线自包含 · 无外部脚本</span></div>
       <div class="metrics"><div class="metric"><strong>20</strong><span>PR 改动文件 · +1450 / −18</span></div><div class="metric"><strong>9</strong><span>可放大图解 · 调用 / 类 / 时序</span></div><div class="metric"><strong>35</strong><span>源码文件快照 · 点击定位行号</span></div><div class="metric"><strong>63 + 177</strong><span>缓存与调度单测 · 非端到端验收</span></div></div>
       <div class="actions"><a class="action primary" href="#invalidation">先看两个 reset</a><a class="action" href="#overview">从头梳理 PR</a><button class="action" data-source="evidence/pr.diff">查看完整 diff</button><button class="action" data-source="evidence/validation.txt">查看验证记录</button><button class="action" id="print-report">打印 / 导出 PDF</button></div>
@@ -163,7 +163,7 @@ dialog{padding:0;border:1px solid var(--line);border-radius:10px;width:min(1440p
 <ul>
 <li><code>bc6440e24</code> 提交的源文件与刚才验证过的内容一致：<code>block_test</code> 63 项、<code>scheduler_test</code> 177 项，共 <strong>240 项通过</strong>。</li>
 <li>包含跨 DP 计划隔离、cache reset、Sequence reset、prompt 改写契约，以及热点切分 / 后续命中的相关用例。</li>
-<li>容器是 <code>dyx-xllm-cann9-20260911</code>；本页内嵌了本次构建 manifest 和关键结果，见 <a href="#source-reference" class="source-link" data-source="evidence/validation.txt" data-line="1" title="打开内嵌源码：evidence/validation.txt:1">验证记录</a>。</li>
+<li>环境为 CANN 9.x NPU 容器；本页内嵌了本次构建 manifest 和关键结果，见 <a href="#source-reference" class="source-link" data-source="evidence/validation.txt" data-line="1" title="打开内嵌源码：evidence/validation.txt:1">验证记录</a>。</li>
 <li><strong>未执行“删除这两处 reset 后”的回归；未完成 NPU 模型端到端精度 / 性能验收。</strong>静态推导、单测契约和实际性能发生频率，是三种不同证据。</li>
 </ul>
 <p>源码：<a href="#source-reference" class="source-link" data-source="evidence/last_commit.diff" data-line="1" title="打开内嵌源码：evidence/last_commit.diff:1">已提交的 DP 缓存调整</a>、<a href="#source-reference" class="source-link" data-source="evidence/pr.diff" data-line="1" title="打开内嵌源码：evidence/pr.diff:1">当前 PR 完整 diff</a>。</p><a class="back-top" href="#top">返回顶部 ↑</a></section>
@@ -410,7 +410,7 @@ release：为什么请求结束，缓存还能继续存在？
 <tbody>
 <tr>
 <td>Checkout</td>
-<td><code>/export/home/dengyingxu1/projects/xllm-main-cann9-20260911-linear-prefix-cache</code></td>
+<td><code>&lt;xllm-repo&gt;</code>（分支 <code>feat/glm53-linear-prefix-cache-hit-op-3</code>）</td>
 </tr>
 <tr>
 <td>分支</td>
@@ -1636,17 +1636,14 @@ lookahead = 1：MTP_TEXT / MTP_MM
 </tbody>
 </table>
 </div><p>不是 <code>linear_prefix_admission_policy_test</code>，也不是把 <code>BlockManagerPoolTest.SomeCase</code> 直接当成 <code>--test-name</code>。</p>
-<p><strong>以下是待执行建议，不是本轮已执行记录。</strong> 按工作区规则，CANN9 使用指定容器 <code>dyx-xllm-cann9-20260911</code>，不能静默换旧容器；即使某 target 标了 CPU_ONLY，也不把宿主机执行当作该容器的验收证据。</p>
-<pre><code class="language-bash">docker inspect --format '{{.Name}} {{.Id}} {{.State.Status}}' dyx-xllm-cann9-20260911
+<p><strong>以下是待执行建议，不是本轮已执行记录。</strong> CANN 9 回归应在指定 NPU 容器内执行，避免混用旧环境或将宿主机执行当作容器验收证据。</p>
+<pre><code class="language-bash"># 在目标 CANN 9 容器中依次运行三组回归单测：
 
-docker exec dyx-xllm-cann9-20260911 bash -lc \
-  'cd /export/home/dengyingxu1/projects/xllm-main-cann9-20260911-linear-prefix-cache &amp;&amp; python setup.py --device npu --test-name mtp_prefix_cache_test test'
+python setup.py --device npu --test-name mtp_prefix_cache_test test
 
-docker exec dyx-xllm-cann9-20260911 bash -lc \
-  'cd /export/home/dengyingxu1/projects/xllm-main-cann9-20260911-linear-prefix-cache &amp;&amp; python setup.py --device npu --test-name block_test test'
+python setup.py --device npu --test-name block_test test
 
-docker exec dyx-xllm-cann9-20260911 bash -lc \
-  'cd /export/home/dengyingxu1/projects/xllm-main-cann9-20260911-linear-prefix-cache &amp;&amp; python setup.py --device npu --test-name scheduler_test test'
+python setup.py --device npu --test-name scheduler_test test
 </code></pre>
 <p>运行时需要保存当时 HEAD、实际容器 ID、完整命令、退出码和新日志。用户已有子模块脏状态，本轮没有擅自调整；若后续构建要求对齐 submodule，应先确认保留方式。</p>
 <h3 id="review--5-pr">5. 提 PR 前的高价值检查</h3>

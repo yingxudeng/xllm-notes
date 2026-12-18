@@ -168,7 +168,7 @@ TEMPLATE = r"""<!doctype html>
     <header class="intro">
       <span class="eyebrow">CODE WALKTHROUGH · 2026-10-28</span>
       <h1>LINEAR 热点前缀缓存<br>把 PR 改动、调用链与状态关系讲清楚</h1>
-      <p class="subtitle">从“为什么要额外停一下”到“谁拥有 checkpoint、何时发布、何时失效”。包含本次 DP setter 调整，以及你刚才问的两个 reset 的作用与必要性。</p>
+      <p class="subtitle">从“为什么要额外停一下”到“谁拥有 checkpoint、何时发布、何时失效”。包含 DP setter 调整，以及两个 reset 的作用与必要性分析。</p>
       <div class="meta"><span class="tag">HEAD <code>{{HEAD_SHORT}}</code></span><span class="tag">对比 <code>xllm_ai_xllm/main</code></span><span class="tag good">240 项单测通过</span><span class="tag">离线自包含 · 无外部脚本</span></div>
       <div class="metrics"><div class="metric"><strong>20</strong><span>PR 改动文件 · +1450 / −18</span></div><div class="metric"><strong>9</strong><span>可放大图解 · 调用 / 类 / 时序</span></div><div class="metric"><strong>{{SOURCE_COUNT}}</strong><span>源码文件快照 · 点击定位行号</span></div><div class="metric"><strong>63 + 177</strong><span>缓存与调度单测 · 非端到端验收</span></div></div>
       <div class="actions"><a class="action primary" href="#invalidation">先看两个 reset</a><a class="action" href="#overview">从头梳理 PR</a><button class="action" data-source="evidence/pr.diff">查看完整 diff</button><button class="action" data-source="evidence/validation.txt">查看验证记录</button><button class="action" id="print-report">打印 / 导出 PDF</button></div>

@@ -24,8 +24,7 @@
         <span class="tag link"><a href="https://github.com/xLLM-AI/xllm/pull/1839">PR #1839</a></span>
         <span class="tag">分支：feat/qwen35_prefix_cache_main_0628</span>
         <span class="tag">改动：+3635 / −265，75 files</span>
-        <span class="tag">核心模块：framework/prefix_cache · block · kv_cache</span>
-        <span class="tag">状态：WIP</span>
+        <span class="tag">历史快照 · 2026-07-08</span>
       </div>
     </header>
 
@@ -44,6 +43,9 @@
     <main>
         <section id="summary">
           <h2>1. 执行摘要</h2>
+          <div class="callout warning">
+            <strong>历史设计快照说明（2026-07-08）：</strong>本文记录 Qwen3.5 Linear-State Prefix Cache 首版 PR #1839 的设计与当时权衡（含 chunk-strided 独立 hash 域）。后续为了与 PD 分离 Decode 节点和 Mooncake 保持一致，已演进为统一 block-size hash + 两次观察非 chunk 热分支准入，最新实现请对照阅读 <a href="../../notes/linear-state-prefix-cache-hot-branch/">非 Chunk 热分支与尾块缓存</a>。
+          </div>
           <p>
             xLLM 的前缀缓存原本只服务标准 KV attention:相同前缀的 token 可零拷贝共享物理 KV block。但 Qwen3.5 引入了 <strong>GDN(Gated Delta Net)linear-attention</strong> 层——以 9B 为例,32 层里有 24 层是 linear、8 层是 full attention。linear 层不保存逐 token 的 KV,而是维护一份<strong>被累积压缩的 recurrent state</strong>。这份 state 每步被 kernel 原地覆盖,无法像 KV 那样按 block 引用计数共享。
           </p>
@@ -150,43 +152,81 @@
           </div>
 
           <h3>3.2 架构图</h3>
-          <pre class="mermaid architecture-diagram">flowchart TB
-  subgraph sched["调度层 (Scheduler / Composite)"]
-    seq["Sequence&lt;br/&gt;linear_state_hashes_"]
-    composite["CompositeBlockManager&lt;br/&gt;跨 leaf min + chunk 对齐 + KV clamp"]
-  end
+          <figure class="svg-diagram">
+            <svg class="zoomable" viewBox="0 0 760 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Qwen3.5 Linear-State Prefix Cache 系统架构图">
+              <defs>
+                <marker id="pr-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,1 L9,5 L0,9 z" fill="var(--accent)"/>
+                </marker>
+                <marker id="pr-arr-t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,1 L9,5 L0,9 z" fill="var(--terra)"/>
+                </marker>
+              </defs>
+              <!-- Layer 1: Scheduler -->
+              <rect x="16" y="14" width="728" height="82" rx="10" fill="var(--bg)" stroke="var(--line)" stroke-dasharray="4 3"/>
+              <text x="28" y="33" font-size="11.5" font-weight="600" fill="var(--muted)">调度层 (Scheduler / Composite)</text>
+              <rect x="44" y="42" width="210" height="44" rx="7" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4"/>
+              <text x="149" y="61" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">Sequence</text>
+              <text x="149" y="77" text-anchor="middle" font-size="11" fill="var(--muted)">linear_state_hashes_</text>
 
-  subgraph leaves["Block Manager Leaves"]
-    kv["KV leaf&lt;br/&gt;BlockManagerImpl&lt;br/&gt;零拷贝共享"]
-    linear["LINEAR leaf&lt;br/&gt;LinearStateBlockManager&lt;br/&gt;checkpoint 拷贝"]
-    lidx{"LinearStatePrefixCache&lt;br/&gt;checkpoint 索引 (LRU)"}
-  end
+              <rect x="330" y="42" width="386" height="44" rx="7" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.4"/>
+              <text x="523" y="61" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">CompositeBlockManager</text>
+              <text x="523" y="77" text-anchor="middle" font-size="11" fill="var(--muted)">跨 leaf 取 min(kv_len, linear_len) + chunk 对齐 + KV clamp</text>
 
-  subgraph worker["Worker 执行层"]
-    op["LinearStateCacheOp&lt;br/&gt;live id / restore / src id"]
-    restore["restore_linear_state_slots&lt;br/&gt;src -&gt; live 逐层拷贝"]
-    forward["Model Forward&lt;br/&gt;has_initial_state = warm/cold"]
-  end
+              <line x1="254" y1="64" x2="327" y2="64" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#pr-arr)"/>
 
-  seq --&gt; composite
-  composite -- allocate_shared --&gt; kv
-  composite -- "allocate_shared token/hash" --&gt; linear
-  linear --&gt; lidx
-  lidx -- "最深 checkpoint" --&gt; linear
-  composite -- "min(kv_len, linear_len)" --&gt; op
-  op --&gt; restore --&gt; forward
+              <!-- Layer 2: Leaves -->
+              <rect x="16" y="122" width="728" height="104" rx="10" fill="var(--bg)" stroke="var(--line)" stroke-dasharray="4 3"/>
+              <text x="28" y="141" font-size="11.5" font-weight="600" fill="var(--muted)">Block Manager Leaves</text>
 
-  classDef schedNode fill:#edf1f8,stroke:#2c4a80,color:#1d2229;
-  classDef kvNode fill:#e7ecff,stroke:#232a52,color:#1d2229;
-  classDef linNode fill:#f6e5df,stroke:#b4533c,color:#1d2229;
-  classDef wkNode fill:#f3f5f9,stroke:#5a6478,color:#1d2229;
-  classDef idxNode fill:#fbe9e7,stroke:#b3261e,color:#1d2229;
+              <rect x="44" y="152" width="190" height="58" rx="7" fill="var(--surface)" stroke="var(--accent)" stroke-width="1.4"/>
+              <text x="139" y="175" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">KV leaf</text>
+              <text x="139" y="193" text-anchor="middle" font-size="11" fill="var(--muted)">BlockManagerImpl · 零拷贝共享</text>
 
-  class seq,composite schedNode;
-  class kv kvNode;
-  class linear,restore linNode;
-  class lidx idxNode;
-  class op,forward wkNode;</pre>
+              <rect x="274" y="152" width="208" height="58" rx="7" fill="var(--terra-soft)" stroke="var(--terra)" stroke-width="1.4"/>
+              <text x="378" y="175" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">LINEAR leaf</text>
+              <text x="378" y="193" text-anchor="middle" font-size="11" fill="var(--muted)">LinearStateBlockManager · 拷贝恢复</text>
+
+              <rect x="526" y="152" width="190" height="58" rx="7" fill="var(--danger-soft)" stroke="var(--danger)" stroke-width="1.4"/>
+              <text x="621" y="175" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">LinearStatePrefixCache</text>
+              <text x="621" y="193" text-anchor="middle" font-size="11" fill="var(--muted)">checkpoint 索引 (LRU)</text>
+
+              <path d="M440,86 L440,108 L139,108 L139,149" fill="none" stroke="var(--accent)" stroke-width="1.4" marker-end="url(#pr-arr)"/>
+              <text x="242" y="104" font-size="10.5" fill="var(--muted)">allocate_shared (KV)</text>
+
+              <path d="M523,86 L523,108 L378,108 L378,149" fill="none" stroke="var(--terra)" stroke-width="1.4" marker-end="url(#pr-arr-t)"/>
+              <text x="456" y="104" font-size="10.5" fill="var(--terra)">allocate_shared (LINEAR)</text>
+
+              <line x1="482" y1="173" x2="523" y2="173" stroke="var(--terra)" stroke-width="1.4" marker-end="url(#pr-arr-t)"/>
+              <line x1="526" y1="191" x2="485" y2="191" stroke="var(--accent)" stroke-width="1.4" marker-end="url(#pr-arr)"/>
+              <text x="504" y="205" text-anchor="middle" font-size="10" fill="var(--muted)">最深 checkpoint</text>
+
+              <!-- Layer 3: Worker -->
+              <rect x="16" y="252" width="728" height="94" rx="10" fill="var(--bg)" stroke="var(--line)" stroke-dasharray="4 3"/>
+              <text x="28" y="271" font-size="11.5" font-weight="600" fill="var(--muted)">Worker 执行层</text>
+
+              <rect x="44" y="282" width="196" height="50" rx="7" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1.4"/>
+              <text x="142" y="303" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">LinearStateCacheOp</text>
+              <text x="142" y="320" text-anchor="middle" font-size="11" fill="var(--muted)">live id / restore / src id</text>
+
+              <rect x="280" y="282" width="206" height="50" rx="7" fill="var(--terra-soft)" stroke="var(--terra)" stroke-width="1.4"/>
+              <text x="383" y="303" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">restore_linear_state_slots</text>
+              <text x="383" y="320" text-anchor="middle" font-size="11" fill="var(--muted)">src → live 跨层拷贝</text>
+
+              <rect x="526" y="282" width="190" height="50" rx="7" fill="var(--ok-soft)" stroke="var(--ok)" stroke-width="1.4"/>
+              <text x="621" y="303" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--ink)">Model Forward</text>
+              <text x="621" y="320" text-anchor="middle" font-size="11" fill="var(--muted)">has_initial_state = warm/cold</text>
+
+              <path d="M580,86 L580,108 L732,108 L732,240 L142,240 L142,279" fill="none" stroke="var(--accent)" stroke-width="1.4" marker-end="url(#pr-arr)"/>
+              <text x="220" y="236" font-size="10.5" fill="var(--accent)">IPC 下发解析后的 LinearStateCacheOp（min 对齐结果）</text>
+              <line x1="240" y1="307" x2="277" y2="307" stroke="var(--terra)" stroke-width="1.5" marker-end="url(#pr-arr-t)"/>
+              <line x1="486" y1="307" x2="523" y2="307" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#pr-arr)"/>
+            </svg>
+            <figcaption>
+              <span>图 1：Scheduler / Composite / 双 Leaf / Worker 执行分层架构</span>
+              <span>离线 SVG · 点击可放大</span>
+            </figcaption>
+          </figure>
 
           <h3>3.3 设计原则</h3>
           <div class="two-col">
@@ -252,31 +292,78 @@
           <p>save 通过 <code>replace_block</code> 原地轮转、不返回新 block;composite 只 append step 2 新 acquire 的。save 是纯 host 侧簿记,不需要 worker 拷贝。</p>
 
           <h3>5.3 时序图</h3>
-          <pre class="mermaid sequence-diagram">sequenceDiagram
-  participant Sched as Scheduler / Composite
-  participant KV as KV leaf
-  participant LIN as LINEAR leaf
-  participant IDX as Checkpoint Index
-  participant WK as Worker (restore + forward)
+          <figure class="svg-diagram">
+            <svg class="zoomable" viewBox="0 0 760 365" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Linear-State Prefix Cache 命中与恢复时序图">
+              <defs>
+                <marker id="seq-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,1 L9,5 L0,9 z" fill="var(--accent)"/>
+                </marker>
+                <marker id="seq-t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,1 L9,5 L0,9 z" fill="var(--terra)"/>
+                </marker>
+              </defs>
+              <!-- Lifeline headers -->
+              <rect x="14" y="12" width="132" height="34" rx="6" fill="var(--accent-soft)" stroke="var(--accent)"/>
+              <text x="80" y="33" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--ink)">Scheduler/Comp</text>
 
-  Sched-&gt;&gt;Sched: update_linear_state_hashes(chunk_stride)
-  Sched-&gt;&gt;KV: allocate_shared(token_ids, block_hashes)
-  KV--&gt;&gt;Sched: shared blocks, kv_len
-  Sched-&gt;&gt;LIN: allocate_shared(token_ids, linear_hashes)
-  activate LIN
-  LIN-&gt;&gt;IDX: match() probe (contains, no LRU)
-  IDX--&gt;&gt;LIN: 最深 checkpoint hit / miss
-  LIN-&gt;&gt;IDX: find() 取回 (refcount+1)
-  LIN--&gt;&gt;Sched: restore src (不入序列), linear_reach
-  deactivate LIN
-  Sched-&gt;&gt;Sched: min(kv_len, linear_reach) + chunk 对齐 + clamp
-  Sched-&gt;&gt;WK: LinearStateCacheOp[]  (live / restore / src)
-  activate WK
-  WK-&gt;&gt;WK: restore_linear_state_slots: src -&gt; live 逐层拷贝
-  WK-&gt;&gt;WK: has_initial_state = warm / cold
-  WK-&gt;&gt;WK: model forward 从 checkpoint 继续
-  WK--&gt;&gt;Sched: step 完成
-  deactivate WK</pre>
+              <rect x="166" y="12" width="112" height="34" rx="6" fill="var(--surface-alt)" stroke="var(--line-strong)"/>
+              <text x="222" y="33" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--ink)">KV leaf</text>
+
+              <rect x="298" y="12" width="124" height="34" rx="6" fill="var(--terra-soft)" stroke="var(--terra)"/>
+              <text x="360" y="33" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--ink)">LINEAR leaf</text>
+
+              <rect x="442" y="12" width="132" height="34" rx="6" fill="var(--danger-soft)" stroke="var(--danger)"/>
+              <text x="508" y="33" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--ink)">Checkpoint Index</text>
+
+              <rect x="594" y="12" width="150" height="34" rx="6" fill="var(--ok-soft)" stroke="var(--ok)"/>
+              <text x="669" y="33" text-anchor="middle" font-size="11.5" font-weight="700" fill="var(--ink)">Worker (restore+fwd)</text>
+
+              <!-- Lifelines -->
+              <line x1="80" y1="46" x2="80" y2="352" stroke="var(--line-strong)" stroke-dasharray="4 3"/>
+              <line x1="222" y1="46" x2="222" y2="352" stroke="var(--line-strong)" stroke-dasharray="4 3"/>
+              <line x1="360" y1="46" x2="360" y2="352" stroke="var(--line-strong)" stroke-dasharray="4 3"/>
+              <line x1="508" y1="46" x2="508" y2="352" stroke="var(--line-strong)" stroke-dasharray="4 3"/>
+              <line x1="669" y1="46" x2="669" y2="352" stroke="var(--line-strong)" stroke-dasharray="4 3"/>
+
+              <!-- Messages -->
+              <text x="88" y="67" font-size="11" fill="var(--muted)">1. update_linear_state_hashes(chunk_stride)</text>
+
+              <line x1="80" y1="90" x2="219" y2="90" stroke="var(--accent)" stroke-width="1.4" marker-end="url(#seq-a)"/>
+              <text x="150" y="85" text-anchor="middle" font-size="11" fill="var(--ink)">2. allocate_shared(KV)</text>
+
+              <line x1="222" y1="114" x2="83" y2="114" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 2" marker-end="url(#seq-a)"/>
+              <text x="150" y="109" text-anchor="middle" font-size="10.5" fill="var(--muted)">shared blocks, kv_len</text>
+
+              <line x1="80" y1="142" x2="357" y2="142" stroke="var(--terra)" stroke-width="1.4" marker-end="url(#seq-t)"/>
+              <text x="220" y="137" text-anchor="middle" font-size="11" fill="var(--terra)">3. allocate_shared(token_ids, linear_hashes)</text>
+
+              <line x1="360" y1="168" x2="505" y2="168" stroke="var(--terra)" stroke-width="1.4" marker-end="url(#seq-t)"/>
+              <text x="434" y="163" text-anchor="middle" font-size="10.5" fill="var(--ink)">4. match() contains（不动 LRU）</text>
+
+              <line x1="508" y1="194" x2="363" y2="194" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 2" marker-end="url(#seq-a)"/>
+              <text x="434" y="189" text-anchor="middle" font-size="10.5" fill="var(--muted)">find() 取最深 checkpoint (ref+1)</text>
+
+              <line x1="360" y1="220" x2="83" y2="220" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 2" marker-end="url(#seq-a)"/>
+              <text x="220" y="215" text-anchor="middle" font-size="10.5" fill="var(--muted)">restore_src（不入序列）, linear_reach</text>
+
+              <rect x="24" y="232" width="234" height="22" rx="4" fill="var(--surface-alt)" stroke="var(--line)"/>
+              <text x="141" y="247" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--ink)">5. min(kv_len, linear_reach) + chunk 对齐</text>
+
+              <line x1="80" y1="274" x2="666" y2="274" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#seq-a)"/>
+              <text x="373" y="269" text-anchor="middle" font-size="11" font-weight="600" fill="var(--accent)">6. LinearStateCacheOp[] (live / restore_requested / src_slot)</text>
+
+              <rect x="536" y="286" width="212" height="36" rx="5" fill="var(--ok-soft)" stroke="var(--ok)"/>
+              <text x="642" y="301" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--ink)">7. restore_linear_state_slots (src→live)</text>
+              <text x="642" y="315" text-anchor="middle" font-size="10.5" fill="var(--muted)">has_initial_state = warm/cold → forward</text>
+
+              <line x1="669" y1="340" x2="83" y2="340" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 2" marker-end="url(#seq-a)"/>
+              <text x="373" y="335" text-anchor="middle" font-size="10.5" fill="var(--muted)">8. step 完成，返回 ForwardOutput</text>
+            </svg>
+            <figcaption>
+              <span>图 2：命中探测、跨 Leaf 对齐与 Worker 侧 Restore 恢复完整时序</span>
+              <span>离线 SVG · 点击可放大</span>
+            </figcaption>
+          </figure>
 
           <h3>5.4 prefill 分配的 gate</h3>
           <p>
@@ -478,26 +565,29 @@ void restore_linear_state_slots(
             </table>
           </div>
         </section>
+      <div class="series-nav">
+        <div class="series-nav-title">系列导航 · Linear-State Prefix Cache 演进</div>
+        <div class="series-grid">
+          <a class="series-link" href="../../notes/linear-state-prefix-cache-internals/">
+            <span class="series-role">配套原理</span>
+            <span class="series-name">Linear-State Prefix Cache 内部机制</span>
+            <span class="series-hint">零拷贝 promotion 换手与四字段契约解析</span>
+          </a>
+          <a class="series-link" href="../../notes/linear-state-prefix-cache-hot-branch/">
+            <span class="series-role">后续演进（最新）</span>
+            <span class="series-name">Linear-State 非 Chunk 热分支与尾块缓存</span>
+            <span class="series-hint">统一 block-size hash、两观察准入与 generation 失效代号</span>
+          </a>
+          <a class="series-link" href="../linear-prefix-cache-pr-walkthrough/index.html">
+            <span class="series-role">源码图解</span>
+            <span class="series-name">LINEAR 热点前缀缓存：PR 图解</span>
+            <span class="series-hint">完整调用链、9 张图解与内嵌源码只读浏览</span>
+          </a>
+        </div>
+      </div>
       </main>
   </div>
 
-  <script type="module">
-    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";
-    mermaid.initialize({
-      startOnLoad: true,
-      theme: "base",
-      securityLevel: "loose",
-      themeVariables: {
-        primaryColor: "#edf1f8",
-        primaryBorderColor: "#2c4a80",
-        primaryTextColor: "#1d2229",
-        lineColor: "#b4533c",
-        fontFamily: "-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif"
-      },
-      flowchart: { htmlLabels: true, curve: "linear" },
-      sequence: { mirrorActors: false }
-    });
-  </script>
   <script defer src="../../assets/article.js"></script>
 </body>
 </html>

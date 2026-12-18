@@ -258,4 +258,96 @@
     const svg = e.target.closest(".mermaid svg, svg.zoomable");
     if (svg) openLightbox(svg);
   });
+
+  /* 9. Heading # Permalink Copy Button */
+  const copyText = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); } catch (__) {}
+      document.body.removeChild(ta);
+    }
+  };
+
+  if (mainEl) {
+    mainEl.querySelectorAll("section[id] > h2, h2[id], h3[id]").forEach((heading) => {
+      const targetId = heading.id || (heading.parentElement && heading.parentElement.id);
+      if (!targetId || heading.querySelector(".heading-anchor")) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "heading-anchor";
+      btn.textContent = "#";
+      btn.title = "复制章节直达链接";
+      btn.setAttribute("aria-label", "复制本节链接");
+      btn.addEventListener("click", async (e) => {
+        e.preventDefault();
+        const url = window.location.protocol === "file:"
+          ? `#${targetId}`
+          : `${window.location.origin}${window.location.pathname}#${targetId}`;
+        if (history.replaceState) {
+          try { history.replaceState(null, "", `#${targetId}`); } catch (_) {}
+        }
+        await copyText(url);
+        btn.textContent = "已复制";
+        btn.classList.add("copied");
+        setTimeout(() => {
+          btn.textContent = "#";
+          btn.classList.remove("copied");
+        }, 1400);
+      });
+      heading.appendChild(btn);
+    });
+  }
+
+  /* 10. Lightweight Inline Term Tooltip (.term[data-tip]) */
+  const terms = document.querySelectorAll(".term[data-tip]");
+  if (terms.length > 0) {
+    const pop = document.createElement("div");
+    pop.className = "term-popover";
+    pop.setAttribute("role", "tooltip");
+    pop.hidden = true;
+    document.body.appendChild(pop);
+
+    let activeTerm = null;
+    const showTip = (el) => {
+      const tip = el.getAttribute("data-tip");
+      if (!tip) return;
+      activeTerm = el;
+      pop.textContent = tip;
+      pop.hidden = false;
+      const rect = el.getBoundingClientRect();
+      const pr = pop.getBoundingClientRect();
+      let left = rect.left + rect.width / 2 - pr.width / 2;
+      left = Math.max(12, Math.min(window.innerWidth - pr.width - 12, left));
+      let top = rect.top - pr.height - 8;
+      if (top < 60) top = rect.bottom + 8;
+      pop.style.left = left + "px";
+      pop.style.top = top + "px";
+    };
+    const hideTip = () => {
+      activeTerm = null;
+      pop.hidden = true;
+    };
+
+    terms.forEach((el) => {
+      if (!el.hasAttribute("tabindex")) el.setAttribute("tabindex", "0");
+      el.addEventListener("mouseenter", () => showTip(el));
+      el.addEventListener("mouseleave", hideTip);
+      el.addEventListener("focus", () => showTip(el));
+      el.addEventListener("blur", hideTip);
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (activeTerm === el) hideTip();
+        else showTip(el);
+      });
+    });
+    document.addEventListener("click", hideTip);
+    window.addEventListener("scroll", hideTip, { passive: true });
+  }
 })();
