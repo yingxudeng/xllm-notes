@@ -3,6 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="近期在 Ascend 910 A3（CANN 9.0.0 / 9.1.0）上做 Qwen3.5-27B、Qwen3.5-35B-A3B 等模型的 AscendC / Triton-Ascend 融合核与跨卡通信核调优时，踩出的硬件行为、编译器边界，以及一批在孤立微基准里看着合理、真机全链路却证伪回退的方案。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Ascend 910 A3 算子调优踩坑与证伪笔记 · xLLM Notes">
+  <meta property="og:description" content="近期在 Ascend 910 A3（CANN 9.0.0 / 9.1.0）上做 Qwen3.5-27B、Qwen3.5-35B-A3B 等模型的 AscendC / Triton-Ascend 融合核与跨卡通信核调优时，踩出的硬件行为、编译器边界，以及一批在孤立微基准里看着合理、真机全链路却证伪回退的方案。">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
   <title>Ascend 910 A3 算子调优踩坑与证伪笔记 · xLLM Notes</title>
   <link rel="stylesheet" href="../../assets/theme.css">
   <style>

@@ -3,6 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="对照 xLLM 当前实现、SGLang KDA MTP、vLLM ReplaySSM 与 vLLM-Ascend 源码，厘清为什么 xLLM 现状是“4 行固定暂存窗口”而非真循环 ring，以及为什么在投机解码（MTP）下应优先走 SGLang 式事务窗口 + 融合写入，暂不照搬 vLLM 的周期性 circular flush。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="GLM-5.3 ReplaySSM 窗口与 Ring Buffer 架构对比 · xLLM Notes">
+  <meta property="og:description" content="对照 xLLM 当前实现、SGLang KDA MTP、vLLM ReplaySSM 与 vLLM-Ascend 源码，厘清为什么 xLLM 现状是“4 行固定暂存窗口”而非真循环 ring，以及为什么在投机解码（MTP）下应优先走 SGLang 式事务窗口 + 融合写入，暂不照搬 vLLM 的周期性 circular flush。">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
   <title>GLM-5.3 ReplaySSM 窗口与 Ring Buffer 架构对比 · xLLM Notes</title>
   <link rel="stylesheet" href="../../assets/theme.css">
   <style>

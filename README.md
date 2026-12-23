@@ -10,11 +10,15 @@ xllm-notes/
 ├── feed.xml                       # Atom RSS 订阅源（由 scripts/gen_feed.py 生成）
 ├── README.md                      # 本文件
 ├── assets/
-│   ├── theme.css                  # 全站暖白书卷风样式（浅/深色切换、术语气泡、系列导航、打印排版）
-│   └── article.js                 # 零依赖交互底座（右侧目录高亮、# 锚点复制、代码复制、Tab、表格筛选、灯箱放大）
+│   ├── favicon.svg                # 站点 SVG 图标
+│   ├── theme.css                  # 全站暖白书卷风样式（浅/深色切换、代码高亮、术语气泡、系列导航、打印排版）
+│   └── article.js                 # 零依赖交互底座（右侧目录高亮、# 锚点复制、语法高亮、代码复制、Tab、表格筛选、灯箱放大）
 ├── scripts/
+│   ├── check_site.py              # 全站质量/脱敏/断链/JS/RSS 自动化审计（同步接入 GitHub Actions CI）
 │   ├── gen_feed.py                # 从 index.html 自动生成 feed.xml
 │   └── pack_standalone.py         # 将任意单篇打包成 100% 自包含单文件 HTML
+├── .github/workflows/
+│   └── ci.yml                     # 每次 push / PR 自动执行 scripts/check_site.py 门禁
 ├── _template/
 │   ├── report.html                # 新文章起手模板
 │   └── STYLE_GUIDE.md             # 排版、组件与脱敏规范（给人与 AI 共用）
@@ -50,7 +54,11 @@ cp _template/report.html notes/$slug/index.html
 # 编辑标题、面包屑、正文与本页交互演示（组件用法见 _template/STYLE_GUIDE.md）
 ```
 
-然后在 `index.html` 对应分区补一张 card 并更新顶部计数即可。
+然后在 `index.html` 对应分区补一张 card 并更新顶部计数，最后跑一遍 RSS 生成与全站审计即可：
+
+```bash
+python3 scripts/gen_feed.py && python3 scripts/check_site.py
+```
 
 ## 打包单文件（离线发给别人）
 

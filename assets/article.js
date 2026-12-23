@@ -350,4 +350,65 @@
     document.addEventListener("click", hideTip);
     window.addEventListener("scroll", hideTip, { passive: true });
   }
+
+  /* 11. Zero-Dependency Lightweight Syntax Highlighting (C++ / Python / Bash) */
+  const escHtml = (s) =>
+    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+  const LANG_SPECS = {
+    cpp: {
+      re: /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|^\s*#[ \t]*[a-zA-Z_]+|\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?(?:[uUlLfF]+)?)\b|\b(?:struct|class|template|typename|constexpr|const|static|inline|void|bool|return|if|else|for|while|switch|case|break|continue|namespace|using|auto|public|private|protected|override|final|virtual|true|false|nullptr|sizeof|std)\b|\b(?:int8_t|int16_t|int32_t|int64_t|uint8_t|uint16_t|uint32_t|uint64_t|size_t|__aicore__|__attribute__)\b)/gm,
+      classify: (tok) => {
+        if (tok.startsWith("//") || tok.startsWith("/*")) return "tok-com";
+        if (tok.startsWith('"') || tok.startsWith("'")) return "tok-str";
+        if (tok.trimStart().startsWith("#")) return "tok-pp";
+        if (/^(?:0x|\d)/.test(tok)) return "tok-num";
+        if (/^(?:u?int\d+_t|size_t|__)/.test(tok)) return "tok-type";
+        return "tok-kw";
+      }
+    },
+    python: {
+      re: /(#[^\n]*|"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b(?:def|class|return|if|elif|else|for|in|while|with|as|import|from|try|except|assert|raise|pass|break|continue|and|or|not|is|lambda|yield|True|False|None)\b|\b(?:torch|int32|int64|uint8|bf16|fp16|fp32)\b)/gm,
+      classify: (tok) => {
+        if (tok.startsWith("#")) return "tok-com";
+        if (tok.startsWith('"') || tok.startsWith("'")) return "tok-str";
+        if (/^(?:0x|\d)/.test(tok)) return "tok-num";
+        if (/^(?:torch|int32|int64|uint8|bf16|fp16|fp32)$/.test(tok)) return "tok-type";
+        return "tok-kw";
+      }
+    },
+    bash: {
+      re: /(#[^\n]*|"(?:\\.|[^"\\])*"|'[^']*'|\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b(?:for|do|done|if|then|fi|in|export|cd|git|python3?|awk|grep|sort|uniq|llvm-nm|llvm-size|llvm-readelf|readelf|nm)\b)/gm,
+      classify: (tok) => {
+        if (tok.startsWith("#")) return "tok-com";
+        if (tok.startsWith('"') || tok.startsWith("'")) return "tok-str";
+        if (/^(?:0x|\d)/.test(tok)) return "tok-num";
+        return "tok-kw";
+      }
+    }
+  };
+
+  document.querySelectorAll("pre:not(.ascii):not(.mermaid) > code[class*='language-']").forEach((codeEl) => {
+    const cls = codeEl.className || "";
+    let lang = null;
+    if (/language-(cpp|c\+\+|c)\b/.test(cls)) lang = "cpp";
+    else if (/language-(python|py)\b/.test(cls)) lang = "python";
+    else if (/language-(bash|sh|shell)\b/.test(cls)) lang = "bash";
+    if (!lang) return;
+
+    const spec = LANG_SPECS[lang];
+    const src = codeEl.textContent || "";
+    let out = "";
+    let last = 0;
+    spec.re.lastIndex = 0;
+    let m;
+    while ((m = spec.re.exec(src)) !== null) {
+      if (m.index > last) out += escHtml(src.slice(last, m.index));
+      const tok = m[0];
+      out += `<span class="${spec.classify(tok)}">${escHtml(tok)}</span>`;
+      last = spec.re.lastIndex;
+    }
+    if (last < src.length) out += escHtml(src.slice(last));
+    codeEl.innerHTML = out;
+  });
 })();

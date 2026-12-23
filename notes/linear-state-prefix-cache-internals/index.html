@@ -3,6 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="GDN 类线性注意力模型的 recurrent state 无法像 KV block 那样零拷贝共享。这篇讲 prefix cache 如何用「零拷贝换手（promotion）save + worker 侧拷贝 restore」这对不对称操作绕过限制，以及原型阶段 LinearStateCacheOp（live slot + 两组对称 hash / slot_id）如何在后续 PR #1839 中收敛出干净的 IPC 边界。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Linear-State Prefix Cache 内部机制 · xLLM Notes">
+  <meta property="og:description" content="GDN 类线性注意力模型的 recurrent state 无法像 KV block 那样零拷贝共享。这篇讲 prefix cache 如何用「零拷贝换手（promotion）save + worker 侧拷贝 restore」这对不对称操作绕过限制，以及原型阶段 LinearStateCacheOp（live slot + 两组对称 hash / slot_id）如何在后续 PR #1839 中收敛出干净的 IPC 边界。">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
   <title>Linear-State Prefix Cache 内部机制 · xLLM Notes</title>
   <link rel="stylesheet" href="../../assets/theme.css">
   <style>

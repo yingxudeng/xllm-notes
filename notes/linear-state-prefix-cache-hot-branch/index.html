@@ -3,6 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="早期线性前缀缓存只在稀疏 chunk 边界（如 8192）落盘，导致高频短前缀和请求尾部无法复用。本文梳理 block-aligned 热分支准入（含 A→B 变热→C 补点→D 命中 步进演示）、尾块 checkpoint、D 节点 block-size hash 约束、从 Radix 原型收敛到 LinearPrefixAdmissionPolicy 的演进，以及缓存 reset 时的 generation 失效代号机制。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Linear-State 非 Chunk 热分支与尾块缓存 · xLLM Notes">
+  <meta property="og:description" content="早期线性前缀缓存只在稀疏 chunk 边界（如 8192）落盘，导致高频短前缀和请求尾部无法复用。本文梳理 block-aligned 热分支准入（含 A→B 变热→C 补点→D 命中 步进演示）、尾块 checkpoint、D 节点 block-size hash 约束、从 Radix 原型收敛到 LinearPrefixAdmissionPolicy 的演进，以及缓存 reset 时的 generation 失效代号机制。">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
   <title>Linear-State 非 Chunk 热分支与尾块缓存 · xLLM Notes</title>
   <link rel="stylesheet" href="../../assets/theme.css">
   <style>

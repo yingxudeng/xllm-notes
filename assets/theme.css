@@ -60,6 +60,14 @@
   --code-bg: var(--surface-code);
   --code-ink: #27303d;
   --code-line: var(--line);
+
+  /* Syntax highlighting (warm paper, muted editorial contrast) */
+  --hl-kw: #2c4a80;
+  --hl-str: #1f6f54;
+  --hl-com: #7d8590;
+  --hl-num: #a64a2e;
+  --hl-type: #69418a;
+  --hl-pp: #9a5233;
 }
 
 [data-theme="dark"] {
@@ -97,6 +105,14 @@
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
   --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.42);
   --code-ink: #d9dde5;
+
+  /* Syntax highlighting (dark mode) */
+  --hl-kw: #8ab0ee;
+  --hl-str: #6ecaa4;
+  --hl-com: #767f8e;
+  --hl-num: #e5967a;
+  --hl-type: #c3a1e6;
+  --hl-pp: #e09872;
 }
 
 /* ---------- Base Reset ---------- */
@@ -840,6 +856,14 @@ pre.ascii {
   font-size: 12.5px;
 }
 
+/* ---------- Lightweight Syntax Highlighting ---------- */
+.tok-kw { color: var(--hl-kw); font-weight: 600; }
+.tok-str { color: var(--hl-str); }
+.tok-com { color: var(--hl-com); font-style: italic; }
+.tok-num { color: var(--hl-num); }
+.tok-type { color: var(--hl-type); }
+.tok-pp { color: var(--hl-pp); }
+
 .copy-btn {
   position: absolute;
   top: 10px;
@@ -1161,6 +1185,69 @@ body.home h2 .count {
   align-items: center;
   gap: 12px;
   margin-top: 24px;
+}
+
+/* ---------- Home Reading Tracks ---------- */
+.reading-tracks {
+  margin: 26px 0 6px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.reading-tracks-head {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--terra);
+  margin: 0 0 12px;
+}
+
+.track-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.track-item {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.track-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  margin-bottom: 5px;
+}
+
+.track-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.track-links a {
+  font-weight: 500;
+}
+
+.track-sep {
+  color: var(--subtle);
+  user-select: none;
+}
+
+@media (max-width: 820px) {
+  .track-grid { grid-template-columns: 1fr; }
 }
 
 .search-input {

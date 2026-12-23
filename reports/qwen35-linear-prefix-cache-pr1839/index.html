@@ -3,6 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="为 Qwen3.5 GDN linear-attention 模型引入前缀缓存能力。本报告覆盖 recurrent state 为何不能照搬 KV 复用、checkpoint 索引设计、独立 hash 域、跨 leaf 复用编排，以及 worker 侧 restore 与并发正确性。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Qwen3.5 Linear-State Prefix Cache 设计报告 · PR #1839">
+  <meta property="og:description" content="为 Qwen3.5 GDN linear-attention 模型引入前缀缓存能力。本报告覆盖 recurrent state 为何不能照搬 KV 复用、checkpoint 索引设计、独立 hash 域、跨 leaf 复用编排，以及 worker 侧 restore 与并发正确性。">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
   <title>Qwen3.5 Linear-State Prefix Cache 设计报告 · PR #1839</title>
   <link rel="stylesheet" href="../../assets/theme.css">
 </head>

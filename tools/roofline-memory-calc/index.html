@@ -3,6 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="针对混合注意力（GDN / Linear State + Full-Attention）与常规 Transformer 模型的单卡 HBM 容量拆分、L2 脏驱逐交叉点，以及 Decode 阶段 Roofline 理论时延下界估算。全离线本地计算，零外部依赖。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="LLM 混合模型显存与 Roofline 估算器 · xLLM Notes">
+  <meta property="og:description" content="针对混合注意力（GDN / Linear State + Full-Attention）与常规 Transformer 模型的单卡 HBM 容量拆分、L2 脏驱逐交叉点，以及 Decode 阶段 Roofline 理论时延下界估算。全离线本地计算，零外部依赖。">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
   <title>LLM 混合模型显存与 Roofline 估算器 · xLLM Notes</title>
   <link rel="stylesheet" href="../../assets/theme.css">
   <style>
@@ -381,7 +386,10 @@
       <section class="calc-panel" aria-label="模型与硬件参数">
         <h2 class="calc-panel-title">
           <span>参数配置</span>
-          <button type="button" class="demo-btn" id="btn-reset-calc">重置默认</button>
+          <span style="display:inline-flex;gap:6px;">
+            <button type="button" class="demo-btn" id="btn-share-calc" title="复制当前配置的分享链接">复制配置链接</button>
+            <button type="button" class="demo-btn" id="btn-reset-calc">重置默认</button>
+          </span>
         </h2>
 
         <div class="field-group">
@@ -1055,43 +1063,148 @@
         ].join("");
       }
 
+      function syncUrl(replaceOnly) {
+        const params = new URLSearchParams();
+        params.set("model", state.modelKey);
+        params.set("chip", state.chipKey);
+        params.set("tp", String(state.tp));
+        params.set("w", state.wPrec);
+        params.set("kv", String(state.kvBytes));
+        params.set("b", String(state.batch));
+        params.set("s", String(SEQ_STEPS[state.seqIdx]));
+        params.set("k", String(state.mtpK));
+        if (state.mtpK > 0) params.set("a", String(Math.round(state.mtpAlpha * 100)));
+        if (state.modelKey === "custom") {
+          ["c-total", "c-active", "c-flayers", "c-kvh", "c-qh", "c-hdim", "c-lstate"].forEach((id) => {
+            params.set(id, $(id).value);
+          });
+        }
+        const qs = "?" + params.toString();
+        if (replaceOnly && history.replaceState) {
+          try { history.replaceState(null, "", qs); } catch (_) {}
+        }
+        return window.location.protocol === "file:"
+          ? qs
+          : `${window.location.origin}${window.location.pathname}${qs}`;
+      }
+
+      function loadFromUrl() {
+        try {
+          const sp = new URLSearchParams(window.location.search);
+          if (!sp.toString()) return;
+          const mk = sp.get("model");
+          if (mk && (mk === "custom" || MODELS[mk])) state.modelKey = mk;
+          const ck = sp.get("chip");
+          if (ck && CHIPS[ck]) state.chipKey = ck;
+          const tp = parseInt(sp.get("tp"), 10);
+          if ([1, 2, 4, 8].includes(tp)) state.tp = tp;
+          const wp = sp.get("w");
+          if (wp && W_PRECS[wp]) state.wPrec = wp;
+          const kv = parseInt(sp.get("kv"), 10);
+          if ([1, 2].includes(kv)) state.kvBytes = kv;
+          const b = parseInt(sp.get("b"), 10);
+          if (Number.isFinite(b) && b >= 1 && b <= 64) state.batch = b;
+          const sVal = parseInt(sp.get("s"), 10);
+          const sIdx = SEQ_STEPS.indexOf(sVal);
+          if (sIdx !== -1) state.seqIdx = sIdx;
+          const k = parseInt(sp.get("k"), 10);
+          if (Number.isFinite(k) && k >= 0 && k <= 4) state.mtpK = k;
+          const a = parseInt(sp.get("a"), 10);
+          if (Number.isFinite(a) && a >= 30 && a <= 90) state.mtpAlpha = a / 100;
+          if (state.modelKey === "custom") {
+            ["c-total", "c-active", "c-flayers", "c-kvh", "c-qh", "c-hdim", "c-lstate"].forEach((id) => {
+              const v = sp.get(id);
+              if (v !== null && v !== "" && Number.isFinite(parseFloat(v))) $(id).value = v;
+            });
+          }
+        } catch (_) {}
+      }
+
+      function applyControlsFromState() {
+        selModel.value = state.modelKey;
+        selChip.value = state.chipKey;
+        customBox.hidden = state.modelKey !== "custom";
+        rngBatch.value = state.batch;
+        rngSeq.value = state.seqIdx;
+        rngAlpha.value = Math.round(state.mtpAlpha * 100);
+        setSegActive("seg-tp", state.tp);
+        setSegActive("seg-wprec", state.wPrec);
+        setSegActive("seg-kvprec", state.kvBytes);
+        setSegActive("seg-mtp", state.mtpK);
+      }
+
       // Bindings
+      let hasUserInteracted = false;
+      function renderAndSync() {
+        render();
+        if (hasUserInteracted) syncUrl(true);
+      }
+
       selModel.addEventListener("change", () => {
+        hasUserInteracted = true;
         state.modelKey = selModel.value;
         customBox.hidden = state.modelKey !== "custom";
-        render();
+        renderAndSync();
       });
 
       selChip.addEventListener("change", () => {
+        hasUserInteracted = true;
         state.chipKey = selChip.value;
-        render();
+        renderAndSync();
       });
 
       ["c-total", "c-active", "c-flayers", "c-kvh", "c-qh", "c-hdim", "c-lstate"].forEach((id) => {
-        $(id).addEventListener("input", render);
+        $(id).addEventListener("input", () => { hasUserInteracted = true; renderAndSync(); });
       });
 
-      bindSeg("seg-tp", (v) => { state.tp = parseInt(v, 10); });
-      bindSeg("seg-wprec", (v) => { state.wPrec = v; });
-      bindSeg("seg-kvprec", (v) => { state.kvBytes = parseInt(v, 10); });
-      bindSeg("seg-mtp", (v) => { state.mtpK = parseInt(v, 10); });
+      bindSeg("seg-tp", (v) => { hasUserInteracted = true; state.tp = parseInt(v, 10); syncUrl(true); });
+      bindSeg("seg-wprec", (v) => { hasUserInteracted = true; state.wPrec = v; syncUrl(true); });
+      bindSeg("seg-kvprec", (v) => { hasUserInteracted = true; state.kvBytes = parseInt(v, 10); syncUrl(true); });
+      bindSeg("seg-mtp", (v) => { hasUserInteracted = true; state.mtpK = parseInt(v, 10); syncUrl(true); });
 
       rngBatch.addEventListener("input", () => {
+        hasUserInteracted = true;
         state.batch = parseInt(rngBatch.value, 10);
-        render();
+        renderAndSync();
       });
 
       rngSeq.addEventListener("input", () => {
+        hasUserInteracted = true;
         state.seqIdx = parseInt(rngSeq.value, 10);
-        render();
+        renderAndSync();
       });
 
       rngAlpha.addEventListener("input", () => {
+        hasUserInteracted = true;
         state.mtpAlpha = parseInt(rngAlpha.value, 10) / 100;
-        render();
+        renderAndSync();
+      });
+
+      $("btn-share-calc").addEventListener("click", async () => {
+        const shareUrl = syncUrl(true);
+        const btn = $("btn-share-calc");
+        try {
+          await navigator.clipboard.writeText(shareUrl);
+        } catch (_) {
+          const ta = document.createElement("textarea");
+          ta.value = shareUrl;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand("copy"); } catch (__) {}
+          document.body.removeChild(ta);
+        }
+        btn.textContent = "已复制 ✓";
+        btn.classList.add("ok-active");
+        setTimeout(() => {
+          btn.textContent = "复制配置链接";
+          btn.classList.remove("ok-active");
+        }, 1600);
       });
 
       $("btn-reset-calc").addEventListener("click", () => {
+        hasUserInteracted = false;
         state.modelKey = "qwen35-27b";
         state.chipKey = "ascend-910a3";
         state.tp = 4;
@@ -1101,19 +1214,15 @@
         state.seqIdx = 4;
         state.mtpK = 3;
         state.mtpAlpha = 0.68;
-        selModel.value = state.modelKey;
-        selChip.value = state.chipKey;
-        customBox.hidden = true;
-        rngBatch.value = state.batch;
-        rngSeq.value = state.seqIdx;
-        rngAlpha.value = 68;
-        setSegActive("seg-tp", state.tp);
-        setSegActive("seg-wprec", state.wPrec);
-        setSegActive("seg-kvprec", state.kvBytes);
-        setSegActive("seg-mtp", state.mtpK);
+        applyControlsFromState();
+        if (history.replaceState) {
+          try { history.replaceState(null, "", window.location.pathname); } catch (_) {}
+        }
         render();
       });
 
+      loadFromUrl();
+      applyControlsFromState();
       render();
     })();
   </script>
