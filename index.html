@@ -3,6 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="围绕 xLLM 推理框架的特性设计报告、PR 源码走读、昇腾 A3 算子调优踩坑与离线 Roofline 工具。">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="xLLM Notes · 工程知识库">
+  <meta property="og:description" content="LLM 推理执行主干、Linear-State Prefix Cache 演进、Ascend 910 A3 算子调优踩坑、MTP3 + XGrammar 零开销约束解码与离线工程工具。">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <title>xLLM Notes · 工程知识库</title>
   <link rel="alternate" type="application/atom+xml" title="xLLM Notes" href="feed.xml">
   <link rel="stylesheet" href="assets/theme.css">
@@ -32,19 +37,63 @@
           aria-label="过滤文章"
         >
         <div class="filter-bar" style="margin:0;">
-          <button type="button" class="filter-pill active" data-sec-filter="all">全部 (10)</button>
-          <button type="button" class="filter-pill" data-sec-filter="notes">知识沉淀 (5)</button>
+          <button type="button" class="filter-pill active" data-sec-filter="all">全部 (11)</button>
+          <button type="button" class="filter-pill" data-sec-filter="notes">知识沉淀 (6)</button>
           <button type="button" class="filter-pill" data-sec-filter="reports">设计报告 (3)</button>
           <button type="button" class="filter-pill" data-sec-filter="tools">实用工具 (2)</button>
         </div>
       </div>
     </header>
 
+    <!-- ============ 专题阅读路径 ============ -->
+    <section class="reading-tracks" aria-label="专题阅读路径">
+      <div class="reading-tracks-head">推荐专题阅读路径</div>
+      <div class="track-grid">
+        <div class="track-item">
+          <div class="track-name">① 运行时与 Prefix Cache 演进</div>
+          <div class="track-links">
+            <a href="notes/xllm-execution-pipeline/">执行主干</a><span class="track-sep">→</span>
+            <a href="notes/kv-cache-block-management/">KV Block</a><span class="track-sep">→</span>
+            <a href="notes/linear-state-prefix-cache-internals/">内部机制</a><span class="track-sep">→</span>
+            <a href="notes/linear-state-prefix-cache-hot-branch/">热分支演进</a><span class="track-sep">→</span>
+            <a href="reports/linear-prefix-cache-pr-walkthrough/index.html">PR 走读</a>
+          </div>
+        </div>
+        <div class="track-item">
+          <div class="track-name">② 昇腾 A3 算子调优与约束解码</div>
+          <div class="track-links">
+            <a href="notes/ascend-910a3-kernel-pitfalls/">A3 踩坑与证伪</a><span class="track-sep">→</span>
+            <a href="notes/mtp3-xgrammar-constrained-decoding/">MTP3 + XGrammar</a><span class="track-sep">→</span>
+            <a href="reports/glm53-replayssm-ring-design/">ReplaySSM 对比</a>
+          </div>
+        </div>
+        <div class="track-item">
+          <div class="track-name">③ 随手开着的离线工程工具</div>
+          <div class="track-links">
+            <a href="tools/roofline-memory-calc/">显存 &amp; Roofline 估算器</a><span class="track-sep">·</span>
+            <a href="tools/ascend-910a3-cheatsheet/">A3 / CANN 9 排障速查卡</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- ============ 知识沉淀 ============ -->
     <div class="home-group" data-group="notes">
       <h2>知识沉淀 <span class="count">notes/</span></h2>
       <p class="section-note">跨 PR 的原理、硬件踩坑与方法论，会随真机经验持续更新。</p>
       <div class="cards">
+        <a class="card" href="notes/mtp3-xgrammar-constrained-decoding/">
+          <div class="card-title">MTP3 + XGrammar 零开销约束解码</div>
+          <p class="card-desc">
+            TP4 分片核内单条 Select 直吃 LSB-first int32 bitmask 消灭全词表 AllGather、零 Fork 回滚 + 延迟异步构图 100% 藏进 Target Validate 背后，附双轨时间轴与 bitmask 交互演示（额外开销 0–1.2%）。
+          </p>
+          <div class="card-meta">
+            <span class="badge interactive">交互演示</span>
+            <span class="badge">MTP3</span>
+            <span class="badge">XGrammar</span>
+            <span class="badge date">2026-12-23</span>
+          </div>
+        </a>
         <a class="card" href="notes/ascend-910a3-kernel-pitfalls/">
           <div class="card-title">Ascend 910 A3 算子调优踩坑与证伪笔记</div>
           <p class="card-desc">

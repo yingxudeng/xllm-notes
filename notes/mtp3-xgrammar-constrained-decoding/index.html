@@ -1,0 +1,645 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="在 Ascend 910 A3（TP4 + MTP3 + Overlap Decode）上通过核内分片 Bitmask Select、零 Fork 回滚、自适应 Draft 与延迟异步构图，将 XGrammar 约束解码额外开销压缩至 0–1.2%。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="MTP3 + XGrammar 零开销约束解码 · xLLM Notes">
+  <meta property="og:description" content="四重协同加速架构与两类混合温度并发 Bug 复盘，附异步掩盖时间轴对比与 LSB-first int32 Bitmask 交互演示。">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
+  <title>MTP3 + XGrammar 零开销约束解码 · xLLM Notes</title>
+  <link rel="stylesheet" href="../../assets/theme.css">
+  <style>
+    /* Timeline demo */
+    .tl-lanes {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin: 6px 0 14px;
+    }
+    .tl-lane {
+      display: grid;
+      grid-template-columns: 112px 1fr;
+      gap: 10px;
+      align-items: center;
+    }
+    .tl-lane-label {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 650;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+    .tl-track {
+      position: relative;
+      height: 40px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--surface-alt);
+      overflow: hidden;
+    }
+    .tl-seg {
+      position: absolute;
+      top: 3px;
+      bottom: 3px;
+      border-radius: 4px;
+      border: 1px solid transparent;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: pointer;
+      transition: transform 0.14s ease, box-shadow 0.14s ease, filter 0.14s ease;
+    }
+    .tl-seg:hover { filter: brightness(0.96); }
+    .tl-seg.selected { box-shadow: 0 0 0 2px var(--ink); z-index: 3; }
+    .tl-seg.npu { background: var(--accent); color: #fff; }
+    .tl-seg.allgather { background: var(--danger); color: #fff; }
+    .tl-seg.bubble {
+      background: repeating-linear-gradient(
+        -45deg,
+        var(--danger-soft),
+        var(--danger-soft) 6px,
+        var(--surface-alt) 6px,
+        var(--surface-alt) 12px
+      );
+      border-color: var(--danger);
+      border-style: dashed;
+      color: var(--danger);
+    }
+    .tl-seg.cpu { background: var(--terra); color: #fff; }
+    .tl-seg.masked { background: var(--ok); color: #fff; }
+    .tl-ruler {
+      display: grid;
+      grid-template-columns: 112px 1fr;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--subtle);
+      margin-bottom: 12px;
+    }
+    .tl-ticks {
+      display: flex;
+      justify-content: space-between;
+    }
+    .tl-stats {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .tl-stat {
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+    }
+    .tl-stat-k { font-size: 11.5px; color: var(--muted); }
+    .tl-stat-v { font-family: var(--font-mono); font-size: 15px; font-weight: 700; color: var(--ink); margin-top: 3px; }
+    .tl-stat-v.ok { color: var(--ok); }
+    .tl-stat-v.bad { color: var(--danger); }
+
+    /* LSB-first Bitmask Playground */
+    .bm-grid {
+      display: grid;
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+      gap: 6px;
+      margin: 12px 0;
+    }
+    .bm-cell {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      padding: 6px 4px;
+      background: var(--bg);
+      text-align: center;
+      font-family: var(--font-mono);
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .bm-cell:hover { border-color: var(--accent); }
+    .bm-cell.allow {
+      border-color: var(--ok);
+      background: var(--ok-soft);
+    }
+    .bm-cell.winner {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      box-shadow: 0 0 0 1.5px var(--accent);
+    }
+    .bm-cell.ban { opacity: 0.62; }
+    .bm-idx { font-size: 10px; color: var(--subtle); }
+    .bm-tok { font-size: 11.5px; font-weight: 700; color: var(--ink); margin: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .bm-val { font-size: 10.5px; color: var(--muted); }
+    .bm-cell.allow .bm-val { color: var(--ok); font-weight: 600; }
+    .bm-cell.ban .bm-val { color: var(--danger); }
+    .bm-readout {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+    }
+    @media (max-width: 720px) {
+      .tl-lane, .tl-ruler { grid-template-columns: 1fr; gap: 4px; }
+      .tl-stats, .bm-readout { grid-template-columns: 1fr; }
+      .bm-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-inner">
+      <span class="brand"><a href="../../">xLLM Notes</a></span>
+      <span class="crumb">/ notes / mtp3-xgrammar-constrained-decoding</span>
+    </div>
+  </div>
+
+  <div class="page">
+    <header>
+      <div class="eyebrow">Notes · Speculative &amp; Structured Decoding · Ascend 910 A3</div>
+      <h1>MTP3 + XGrammar 零开销约束解码</h1>
+      <p class="subtitle">
+        在 TP4 分片 <code>lm_head</code> + MTP3 投机解码 + Overlap Decode 架构上开启 <code>json_schema</code> 时，常规路径会因为 4× 全词表 AllGather、同步 CPU 构图气泡和重复状态恢复而大幅掉速。本文拆解如何通过四重协同优化，将约束解码额外开销压缩至 <strong>0%–1.2%</strong>，并把复杂 schema 热请求 TTFT 打掉 <strong>11.6×</strong>。
+      </p>
+      <div class="meta">
+        <span class="tag accent">Note</span>
+        <span class="tag">MTP3</span>
+        <span class="tag">XGrammar</span>
+        <span class="tag">AscendC</span>
+        <span class="tag">2026-12-23</span>
+      </div>
+    </header>
+
+    <nav class="toc" aria-label="目录">
+      <a href="#bottlenecks">1. 四重结构性瓶颈</a>
+      <a href="#timeline">2. 异步掩盖时间轴</a>
+      <a href="#bitmask">3. 核内分片 Bitmask Select</a>
+      <a href="#cpu-opt">4. 零 Fork、自适应 Draft 与热键</a>
+      <a href="#bugs">5. 混合温度与早停并发坑</a>
+      <a href="#results">6. 真机验收数据</a>
+    </nav>
+
+    <main>
+      <section id="bottlenecks">
+        <h2>1. 为什么在 TP4 + MTP3 上开 <code>json_schema</code> 会腰斩性能</h2>
+        <p>
+          在标准解码路径上，27B/35B 类大词表模型（词表 <code>V = 248,320</code>）通常会在 TP4 下开启<strong>分片 <code>lm_head</code> 采样</strong>：每张卡只对本地 <code>V/4 = 62,080</code> 列 logits 做本地 Top-K / Gumbel-Max 归约，只在跨卡间同步极小的候选标量，避免搬运整张全词表 logits。
+        </p>
+        <p>
+          但一旦同时叠加上 <span class="term" data-tip="Multi-Token Prediction 3 步投机解码：每轮跑 3 步 Draft + 1 步 4-token Target 并行验证">MTP3</span>、<span class="term" data-tip="基于上下文无关文法状态机的结构化输出约束引擎，每步产出词表级 bitmask">XGrammar</span> 与 Overlap Decode，传统实现会立刻冒出四重结构性瓶颈：
+        </p>
+        <div class="summary-grid">
+          <div class="metric">
+            <strong>4× AllGather</strong>
+            <span>约束态关闭分片采样，每步全卡汇聚 <code>[B*4, 248320]</code> logits</span>
+          </div>
+          <div class="metric">
+            <strong>&gt;1.4 s TTFT</strong>
+            <span>热请求每次 <code>SerializeJSON()</code> 拼语法缓存 key，复杂 <code>maxLength</code> 尖刺</span>
+          </div>
+          <div class="metric">
+            <strong>4.32 ms 气泡</strong>
+            <span>同步 D2H + 逐请求 Fork 语法状态 + 单线程填 mask + 每步 <code>aclrtMallocHost</code></span>
+          </div>
+          <div class="metric">
+            <strong>4× 冗余恢复</strong>
+            <span>Overlap 稳态每步在全部 4 rank 重复跑 <code>restore_json_object_states</code></span>
+          </div>
+        </div>
+        <div class="callout">
+          <strong>核心思路：</strong>四重瓶颈分属 <em>算子通信、CPU 状态机、异步流水排程、请求键缓存</em> 四个层面，单改任何一处都压不到零开销；只有把四层一起打通——<strong>核内分片直吃 bitmask + 零 Fork 多线程构图 + 把 4.32 ms 构图藏进 12 ms Target Validate 背后 + 稳态跳过冗余恢复</strong>——才能让约束态与无约束态的 ITL 几乎重合。
+        </div>
+      </section>
+
+      <section id="timeline">
+        <h2>2. 把 4.32 ms CPU 构图 100% 藏在 Target Validate 背后</h2>
+        <p>
+          MTP3 的单步天然包含一段长达 <code>~12 ms</code> 的 64 层 Target Validate（并行验证 4 个 token）。传统写法在 Draft 结束之后、Target 采样之前<strong>同步</strong>执行 D2H、语法状态 Fork 和 bitmask 填充，在 NPU 时间线上硬生生砸出一条 <code>4.32 ms</code> 的空闲气泡；再加上被迫回退的 4× 全词表 AllGather，单步耗时直接暴涨。
+        </p>
+        <p>
+          优化后的关键排程改动只有一句话：<strong>把 <code>Draft-2 D2H + 8 线程零 Fork 构图 + 双缓冲零分配异步 H2D</code> 延迟挂接到 <code>model_executor_-&gt;forward</code> 之后</strong>——此时 NPU 正忙着跑 64 层 Target Validate（<code>~12 ms</code>），CPU 侧的 <code>4.32 ms</code> 构图与异步 H2D 全部落在 NPU 计算阴影里，等 Target 算完 <code>lm_head</code> 需要掩码时，双缓冲里的 bitmask 早已就位。切换下方模式并点击任意阶段查看细节：
+        </p>
+
+        <!-- Interactive Demo 1: Sync vs Async Overlap Timeline -->
+        <div class="demo-box" id="tl-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互对比：同步约束气泡 vs 延迟异步掩盖时间轴 <span class="demo-badge">Timeline</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn danger-active" id="tl-mode-sync">传统同步路径（气泡 + AllGather）</button>
+              <button type="button" class="demo-btn" id="tl-mode-async">四重异步融合（0 气泡 + 分片采样）</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="tl-ruler">
+              <span>时间标尺 (ms)</span>
+              <div class="tl-ticks"><span>0</span><span>4 ms</span><span>8 ms</span><span>12 ms</span><span>16 ms</span><span>20 ms</span></div>
+            </div>
+            <div class="tl-lanes">
+              <div class="tl-lane">
+                <div class="tl-lane-label">NPU 计算/通信</div>
+                <div class="tl-track" id="tl-npu"></div>
+              </div>
+              <div class="tl-lane">
+                <div class="tl-lane-label">CPU XGrammar<br>+ H2D 传输</div>
+                <div class="tl-track" id="tl-cpu"></div>
+              </div>
+            </div>
+            <div class="tl-stats" id="tl-stats"></div>
+          </div>
+          <div class="demo-caption" id="tl-caption"></div>
+        </div>
+
+        <p>
+          除延迟挂接外，稳态 overlap 还补齐了三项关键细节：① 跳过全 4 rank 的冗余 <code>restore_json_object_states</code>，改为就地 <code>verify_and_advance_json_accepted_rows</code>；② 批次缩容时按 <code>sequence_id</code> 复用已预计算的语法状态，不再整批重建；③ 修复单条序列命中 EOS 时误触发整批回退路径的问题。
+        </p>
+      </section>
+
+      <section id="bitmask">
+        <h2>3. 硬件融合分片掩码：单条 <code>Select</code> 消灭 4× 全词表 AllGather</h2>
+        <p>
+          就算把 CPU 构图藏起来了，如果采样阶段还是把 <code>[B*4, 248320]</code> logits 在 4 张卡间 AllGather，通信带宽仍会把优化吃光。根治办法是在 TP4 分片采样核 <code>tp4_sharded_head.cpp</code> 中新增 <code>xllm_tp4_sharded_head_stage1_masked</code>，让每张卡直接在本地词表分片 <code>[rank_start, rank_end)</code> 内消费 XGrammar 产出的 <strong>LSB-first <code>int32</code> bitmask</strong>：
+        </p>
+        <ul>
+          <li>每 32 个词表 token 打包为 1 个 <code>int32</code> 字（<code>word_idx = global_tok &gt;&gt; 5</code>，<code>bit_idx = global_tok &amp; 31</code>）。</li>
+          <li>核内无需把 bitmask 展开成 FP32/BF16 大张量，直接按分片偏移读取对应 <code>int32</code> 字，解出标志位后用单条向量指令 <code>AscendC::Select</code> 把禁止 token 的 logit 置为 <code>-inf</code>（相对无掩码分片核实测仅增加 <strong><code>+0.4 µs</code></strong>）。</li>
+          <li>由此完整解锁约束态下的 <code>allow_target_sharded_sample</code>、<code>selected_token_idxes_is_identity</code> 与 <code>reuse_target_samples</code>，贯通 <code>Tp4ShardedHeadSampler / Mtp3D4Head / VLMWorkerImpl / LLMWorkerImpl / MTPWorkerImpl</code>，彻底消灭 4× 全词表 AllGather。</li>
+        </ul>
+
+        <!-- Interactive Demo 2: LSB-first int32 Bitmask Playground -->
+        <div class="demo-box" id="bm-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互演示：LSB-first <code>int32</code> Bitmask 核内 <code>Select</code> <span class="demo-badge">32 Tokens / Word</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn active" data-bm-preset="key">状态：等待 JSON 键名</button>
+              <button type="button" class="demo-btn" data-bm-preset="num">状态：等待数值 0–9</button>
+              <button type="button" class="demo-btn" data-bm-preset="close">状态：等待结束符</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:8px;">
+              点击任意 token 格子可手动翻转对应 bit（<code>1 = 放行保留 logit</code>，<code>0 = Select 置 -inf</code>），观察打包后的 <code>int32</code> 十六进制字与本地分片赢家变化：
+            </div>
+            <div class="bm-grid" id="bm-grid"></div>
+            <div class="bm-readout" id="bm-readout"></div>
+          </div>
+          <div class="demo-caption" id="bm-caption"></div>
+        </div>
+
+        <pre><code class="language-cpp">// xllm_tp4_sharded_head_stage1_masked 核内关键逻辑示意（+0.4 us 相对无掩码）
+// 每张卡只处理本地词表分片 [vocab_start, vocab_end)，零全词表 AllGather
+const uint32_t global_tok = vocab_start + local_tok;
+const uint32_t mask_word  = bitmask_row[global_tok &gt;&gt; 5];      // 每 32 token 共用 1 个 int32
+const bool     allowed    = ((mask_word &gt;&gt; (global_tok &amp; 31)) &amp; 1u) != 0;
+
+// 向量化单条 Select：合法位保留原始 logit，非法位直接置 -inf
+AscendC::Select(masked_logits, bit_sel_mask, raw_logits, neg_inf, AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, vec_len);</code></pre>
+
+        <div class="callout">
+          <strong>算子验证标准：</strong>该 AscendC 核经过 18 个跨 rank 边界位专项测试、<code>rows = 1..64</code> 贪心采样与参考路径逐位一致（<code>torch.equal</code>），以及 800/800 次 Gumbel-Max 随机采样零非法 token 泄漏验证；同时修复了多步草稿出现非法 token 时的 <code>invalid_draft</code> 截断顺序。
+        </div>
+      </section>
+
+      <section id="cpu-opt">
+        <h2>4. 零 Fork 回滚、自适应异步 Draft 与热请求缓存键</h2>
+        <p>
+          解决了 NPU 侧的 AllGather 和排程气泡后，CPU 侧仍有三块会拖慢吞吐或引发长尾尖刺的开销：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>子问题</th><th>原实现代价</th><th>优化解法</th><th>实测效果</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>热请求语法缓存键</strong></td>
+                <td>每次请求调 <code>SerializeJSON()</code> 序列化整份 schema 字符串</td>
+                <td>引入 <code>grammar_id_from_spec</code> 与 <code>constraint_state_transport</code>，按规范标识复用已编译语法，两阶段跳过冗余恢复</td>
+                <td>复杂 <code>maxLength</code> schema 热请求 TTFT <strong><code>1423.6 → 123.0 ms</code>（<code>11.6×</code>）</strong></td>
+              </tr>
+              <tr>
+                <td><strong>多步草稿 bitmask 填充</strong></td>
+                <td>每条序列 Fork XGrammar 状态副本，单线程循环填 4 个位置 mask</td>
+                <td>新增 <code>XGrammarState::rollback</code> 原位回滚 + 8 线程零 Fork 并行 <code>fill_target_bitmasks_from_drafts_into</code></td>
+                <td>消灭频繁状态深拷贝分配，构图总耗时稳控在 <code>4.32 ms</code> 内被完全掩盖</td>
+              </tr>
+              <tr>
+                <td><strong>Draft 约束 vs 速度权衡</strong></td>
+                <td>每步 Draft 强制同步受限，破坏 3 步小模型连发流水</td>
+                <td><strong>自适应异步无约束 Draft：</strong>稳态下 Draft 无约束高速连发；若连续 2 步 <code>pos-0</code> 被语法拒绝，自动切入 4 步受限冷却期</td>
+                <td>正常 JSON 享满速 Draft；对抗/极严 schema 实测 <code>6.03 ms</code> ITL，无死循环</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          另外，用预分配双缓冲（double buffer）替代原先每步申请释放的 <code>aclrtMallocHost</code>，既消除了驱动内存锁争用，也保证了 H2D 异步拷贝和下一轮 CPU 填充完全无数据竞争。
+        </p>
+      </section>
+
+      <section id="bugs">
+        <h2>5. 高并发压测踩出的两类隐蔽 Bug（混合温度 &amp; 早停）</h2>
+        <p>
+          功能跑通和单并发测速通过，并不代表线上多并发安全。在 24 路混合温度（<code>temp=0</code> 贪心 + <code>temp&gt;0</code> 随机采样）同批 overlap 压测中，暴露出两类极难在单请求单测里复现的边界缺陷：
+        </p>
+
+        <div class="tabs">
+          <div class="tab-bar" role="tablist">
+            <button type="button" class="tab-btn" role="tab" data-tab="bug-flush" aria-selected="true"><span class="dot bad"></span>Bug 1：延迟 Flush 与早停竞态崩溃</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="bug-mix" aria-selected="false"><span class="dot warn"></span>Bug 2：混合温度同批重叠失配（3 处修复）</button>
+          </div>
+          <div class="tab-panel" data-panel="bug-flush">
+            <p><strong>现象：</strong>线上触发 <code>Check failed: !pending_target_context_.accepted_tokens.defined()</code> 断言崩溃。原因是含 <code>json_object</code> 批次开启了延迟 flush，而在 <code>if (halt_json_draft)</code> 早停分支里漏掉了把挂起的上一轮 host 状态物化。</p>
+            <pre><code class="language-cpp">// 修复（mtp_worker_impl.cpp）：
+// 1. 含 has_json_object_states 的批次关闭连续延迟 flush
+// 2. 早停分支内强制兜底物化挂起状态，避免下轮触发 DCHECK 崩溃
+if (halt_json_draft) {
+  materialize_pending_target_host_state();
+  return;
+}</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="bug-mix" hidden>
+            <p><strong>现象：</strong>同一批次混跑贪心与随机采样请求时，出现偶发非法 token 覆盖或单请求语法异常拖垮整批。</p>
+            <pre><code class="language-cpp">// 修复 ① validate()：禁止覆写更早位置拒绝写入的 -1
+if (output_row[first_invalid] &gt;= 0) {
+  output_row[first_invalid] = fallback_token;
+}
+
+// 修复 ② RejectionSampler::normalize_recovered_probs()：
+// max(0, target_p - draft_p) 残差和为 0 时，优先退回“掩码后归一化 target_probs”
+// 绝不能退回未掩码分布导致吐出非法 JSON token
+
+// 修复 ③ check_mtp_decode_states()：
+// 跳过已标记 json_object_errors 的重叠行，隔离单请求异常不拖垮同批正常请求</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="results">
+        <h2>6. Ascend 910 A3 真机验收数据</h2>
+        <p>
+          测试环境：Ascend 910 A3（TP4 Decode + MTP3 + Overlap Decode + VLM 后端，27B 混合模型）。所有约束场景实测 <strong><code>json_ok = 100%</code></strong>、0 运行错误、0 <code>-1</code> 告警，6 个约束/overlap C++ 单测套件全部通过：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>测试场景</th>
+                <th class="num">约束态 (<code>json_schema</code>) ITL</th>
+                <th class="num">同版无约束 ITL</th>
+                <th class="num">额外开销</th>
+                <th>备注</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="highlight">
+                <td><code>C=1</code> NoThink</td>
+                <td class="num"><strong>5.63 ms</strong>（mean 5.55 ms）</td>
+                <td class="num">5.80 ms（mean 5.73 ms）</td>
+                <td class="num"><strong>~0%</strong></td>
+                <td>持平略优（测试抖动内）</td>
+              </tr>
+              <tr>
+                <td><code>C=1</code> Thinking</td>
+                <td class="num"><strong>5.05 ms</strong></td>
+                <td class="num">4.99 ms</td>
+                <td class="num"><strong>+1.2%</strong></td>
+                <td>长思维链 + 结尾 JSON 约束</td>
+              </tr>
+              <tr>
+                <td><code>C=4</code> NoThink</td>
+                <td class="num"><strong>6.32 ms</strong></td>
+                <td class="num">6.27 ms</td>
+                <td class="num"><strong>+0.8%</strong></td>
+                <td>系统吞吐 <code>498.6 tok/s</code></td>
+              </tr>
+              <tr>
+                <td><code>C=8</code> NoThink</td>
+                <td class="num"><strong>6.83 ms</strong>（mean 6.72 ms）</td>
+                <td class="num">6.76 ms（mean 6.74 ms）</td>
+                <td class="num"><strong>+1.0%</strong></td>
+                <td>mean 持平，吞吐 <code>899.3 tok/s</code></td>
+              </tr>
+              <tr class="highlight">
+                <td>复杂 <code>maxLength</code> Schema（热请求）</td>
+                <td class="num">TTFT <strong>123.0 ms</strong> / ITL <strong>6.62 ms</strong></td>
+                <td class="num">优化前 1423.6 ms / 8.95 ms</td>
+                <td class="num"><strong>TTFT 11.6×</strong></td>
+                <td>ITL 同步降 <code>-26%</code></td>
+              </tr>
+              <tr>
+                <td>Adversarial <code>C=1</code>（强对抗 schema）</td>
+                <td class="num"><strong>6.03 ms</strong></td>
+                <td class="num">—</td>
+                <td class="num">2/2 合法</td>
+                <td>触发自适应冷却，无死循环</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <strong>工程复盘（为什么建议拆成 3 个独立 PR 回流上游）：</strong>① 先合纯 Bugfix（延迟 flush 兜底 + 混合温度 <code>-1</code> 与残差退回，零风险）；② 再合纯 C++ CPU 异步构图与零 Fork 回滚（跨 GPU/NPU 通用受益）；③ 最后单独合 AscendC 硬件分片掩码核及其边界/Gumbel-Max 单测。这样每个 PR 都能独立审查与验证。
+        </div>
+      </section>
+
+      <div class="series-nav">
+        <div class="series-nav-title">延伸阅读 · 执行主干与算子调优</div>
+        <div class="series-grid">
+          <a class="series-link" href="../ascend-910a3-kernel-pitfalls/">
+            <span class="series-role">算子与硬件踩坑</span>
+            <span class="series-name">Ascend 910 A3 算子调优踩坑与证伪笔记</span>
+            <span class="series-hint">aclrtNotify 1-bit 死锁、192 MiB L2、16 KiB I-Cache 与 MTP4 证伪</span>
+          </a>
+          <a class="series-link" href="../xllm-execution-pipeline/">
+            <span class="series-role">运行时主干</span>
+            <span class="series-name">xLLM NPU 推理执行主干</span>
+            <span class="series-hint">step → prepare → forward → sample 与 MTP 拒绝采样链</span>
+          </a>
+          <a class="series-link" href="../../tools/roofline-memory-calc/">
+            <span class="series-role">配套工具</span>
+            <span class="series-name">LLM 混合模型显存与 Roofline 估算器</span>
+            <span class="series-hint">交互测算 MTP 步数、几何接受率与单步 HBM 地板</span>
+          </a>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script defer src="../../assets/article.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      /* ========== Demo 1: Sync vs Async Overlap Timeline ========== */
+      const MAX_MS = 20.0;
+      const TIMELINES = {
+        sync: {
+          npu: [
+            { id: "s-d", start: 0, dur: 2.2, cls: "npu", label: "3× Draft (2.2ms)",
+              desc: "3 步 Draft 小模型前向（含每步受限同步 overhead，耗时约 2.2 ms）。" },
+            { id: "s-bub", start: 2.2, dur: 4.32, cls: "bubble", label: "NPU 干等气泡 (4.32ms)",
+              desc: "致命空泡：NPU 必须等 CPU 同步完成 D2H、逐请求 Fork XGrammar 状态、单线程填 bitmask 和 aclrtMallocHost 拷贝后才能继续。" },
+            { id: "s-tgt", start: 6.52, dur: 11.4, cls: "npu", label: "64L Target Validate (11.4ms)",
+              desc: "64 层 Target 模型并行验证 4 个 token（约 11.4 ms）。" },
+            { id: "s-ag", start: 17.92, dur: 1.78, cls: "allgather", label: "4×AllGather",
+              desc: "分片采样被关闭，被迫在 4 张卡间全量 AllGather [B*4, 248320] 全词表 logits 再掩码采样（额外 +1.78 ms）。" }
+          ],
+          cpu: [
+            { id: "s-c1", start: 2.2, dur: 3.7, cls: "cpu", label: "D2H + Fork + 填 Mask (3.7ms)",
+              desc: "同步 D2H 拿 draft token → 每条序列深拷贝 Fork 语法状态 → 单线程逐位填充 bitmask。" },
+            { id: "s-c2", start: 5.9, dur: 0.62, cls: "cpu", label: "Malloc+H2D",
+              desc: "每步调用 aclrtMallocHost 申请页锁内存并同步拷贝 bitmask 到 NPU（叠加全 4 rank 冗余 restore）。" }
+          ],
+          stats: [
+            { k: "单步总关键路径", v: "~19.7 ms", cls: "bad" },
+            { k: "NPU 同步空泡", v: "4.32 ms（完全暴露）", cls: "bad" },
+            { k: "采样通信开销", v: "4× 全词表 AllGather", cls: "bad" }
+          ],
+          defaultCap: "传统同步路径：4.32 ms CPU 构图直接暴露成 NPU 空泡，尾部还要再付一次 4× 全词表 AllGather 通信税。"
+        },
+        async: {
+          npu: [
+            { id: "a-d", start: 0, dur: 1.5, cls: "npu", label: "3× 异步 Draft (1.5ms)",
+              desc: "稳态下自适应无约束 Draft 高速连发（连续 2 步 pos-0 拒才切 4 步受限冷却），省去每步 Draft 同步。" },
+            { id: "a-tgt", start: 1.5, dur: 11.4, cls: "npu", label: "64L Target Validate (11.4ms)",
+              desc: "64 层 Target 并行验证 4 个 token；在启动 forward 的同时，CPU 在后台把 bitmask 算完并异步 H2D 进双缓冲。" },
+            { id: "a-sel", start: 12.9, dur: 0.35, cls: "masked", label: "Select",
+              desc: "xllm_tp4_sharded_head_stage1_masked 核内单条 Select 直吃 LSB-first int32 bitmask（相对无掩码仅 +0.4 µs），零全词表 AllGather！" }
+          ],
+          cpu: [
+            { id: "a-c1", start: 1.5, dur: 3.9, cls: "masked", label: "延迟 D2H + 8T 零Fork 构图 (3.9ms)",
+              desc: "挂接在 model_executor_->forward 之后并行执行：XGrammarState::rollback 原位回滚 + 8 线程零 Fork 填 bitmask，100% 落在 11.4 ms NPU 计算阴影里！" },
+            { id: "a-c2", start: 5.4, dur: 0.42, cls: "masked", label: "双缓冲异步 H2D",
+              desc: "预分配双缓冲零 aclrtMallocHost 异步 H2D，比 Target Validate 结束早 ~7 ms 就绪，稳态同步跳过 4 rank 冗余 restore。" }
+          ],
+          stats: [
+            { k: "单步总关键路径", v: "~13.2 ms（几乎 = 无约束）", cls: "ok" },
+            { k: "暴露的 CPU 构图气泡", v: "0.00 ms（100% 掩盖）", cls: "ok" },
+            { k: "核内掩码额外耗时", v: "+0.4 µs（0 AllGather）", cls: "ok" }
+          ],
+          defaultCap: "四重异步融合：4.32 ms CPU 构图与双缓冲异步 H2D 100% 藏在 64L Target Validate 背后；核内分片 Select 彻底消灭全词表 AllGather，实测约束开销压至 0–1.2%。"
+        }
+      };
+
+      let tlMode = "sync";
+      let tlSelected = null;
+      const btnSync = document.getElementById("tl-mode-sync");
+      const btnAsync = document.getElementById("tl-mode-async");
+      const elNpu = document.getElementById("tl-npu");
+      const elCpu = document.getElementById("tl-cpu");
+      const elStats = document.getElementById("tl-stats");
+      const elTlCap = document.getElementById("tl-caption");
+
+      function renderTimeline() {
+        const cfg = TIMELINES[tlMode];
+        btnSync.className = "demo-btn" + (tlMode === "sync" ? " danger-active" : "");
+        btnAsync.className = "demo-btn" + (tlMode === "async" ? " ok-active" : "");
+
+        const buildLane = (container, segs) => {
+          container.innerHTML = "";
+          segs.forEach((seg) => {
+            const div = document.createElement("button");
+            div.type = "button";
+            div.className = `tl-seg ${seg.cls}` + (tlSelected && tlSelected.id === seg.id ? " selected" : "");
+            div.style.left = `${(seg.start / MAX_MS) * 100}%`;
+            div.style.width = `${Math.max(2.5, (seg.dur / MAX_MS) * 100)}%`;
+            div.textContent = seg.label;
+            div.title = `${seg.label}: ${seg.desc}`;
+            div.addEventListener("click", () => { tlSelected = seg; renderTimeline(); });
+            container.appendChild(div);
+          });
+        };
+
+        buildLane(elNpu, cfg.npu);
+        buildLane(elCpu, cfg.cpu);
+
+        elStats.innerHTML = cfg.stats.map((s) => (
+          `<div class="tl-stat"><div class="tl-stat-k">${s.k}</div><div class="tl-stat-v ${s.cls}">${s.v}</div></div>`
+        )).join("");
+        elTlCap.textContent = tlSelected ? `${tlSelected.label}：${tlSelected.desc}` : cfg.defaultCap;
+      }
+
+      btnSync.addEventListener("click", () => { tlMode = "sync"; tlSelected = null; renderTimeline(); });
+      btnAsync.addEventListener("click", () => { tlMode = "async"; tlSelected = null; renderTimeline(); });
+      renderTimeline();
+
+      /* ========== Demo 2: LSB-first int32 Bitmask Playground ========== */
+      const TOKENS = [
+        { s: '"name"', lg: 4.8 }, { s: '"age"', lg: 4.2 }, { s: '"ok"', lg: 3.1 }, { s: '"id"', lg: 2.9 },
+        { s: '0', lg: 3.5 }, { s: '1', lg: 5.4 }, { s: '2', lg: 4.9 }, { s: '3', lg: 3.8 },
+        { s: '4', lg: 2.7 }, { s: '5', lg: 4.1 }, { s: '6', lg: 2.2 }, { s: '7', lg: 3.0 },
+        { s: '8', lg: 1.9 }, { s: '9', lg: 2.4 }, { s: '}', lg: 5.1 }, { s: ',', lg: 4.6 },
+        { s: ':', lg: 6.2 }, { s: '[', lg: 1.5 }, { s: ']', lg: 1.2 }, { s: 'true', lg: 3.4 },
+        { s: 'false', lg: 2.8 }, { s: 'null', lg: 1.7 }, { s: 'the', lg: 7.9 }, { s: 'hello', lg: 6.8 },
+        { s: '\\n', lg: 5.9 }, { s: ' ', lg: 4.4 }, { s: '```', lg: 6.5 }, { s: '<eos>', lg: 3.9 },
+        { s: 'json', lg: 5.2 }, { s: 'err', lg: 1.1 }, { s: '(', lg: 0.9 }, { s: ')', lg: 0.8 }
+      ];
+
+      const PRESETS = {
+        key:   { bits: [0, 1, 2, 3], desc: "语法状态：刚输出 `{`，仅允许合法 JSON 键名（bit 0..3）；原始最高 logit 的 `the` (7.9) 与 `\\n` (5.9) 被 Select 置 -inf，分片赢家落到 `\"name\"`。" },
+        num:   { bits: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13], desc: "语法状态：刚输出 `\"age\": `，仅允许数字 token（bit 4..13）；所有非数字高 logit 词全部置 -inf，分片赢家落到 `1` (5.4)。" },
+        close: { bits: [14, 15], desc: "语法状态：值已闭合，仅允许 `}` 或 `,`（bit 14..15）；核内单条 Select 直接筛出合法闭符号 `}` (5.1)。" }
+      };
+
+      let bmMask = 0;
+      let bmPresetKey = "key";
+      const bmGrid = document.getElementById("bm-grid");
+      const bmReadout = document.getElementById("bm-readout");
+      const bmCap = document.getElementById("bm-caption");
+      const bmBtns = Array.from(document.querySelectorAll("[data-bm-preset]"));
+
+      function loadPreset(k) {
+        bmPresetKey = k;
+        let m = 0;
+        PRESETS[k].bits.forEach((b) => { m = (m | (1 << b)) >>> 0; });
+        bmMask = m >>> 0;
+        bmBtns.forEach((b) => b.className = "demo-btn" + (b.dataset.bmPreset === k ? " active" : ""));
+        renderBitmask(PRESETS[k].desc);
+      }
+
+      function renderBitmask(customNote) {
+        let bestIdx = -1, bestLg = -Infinity, allowedCount = 0;
+        for (let i = 0; i < 32; i++) {
+          const on = ((bmMask >>> i) & 1) === 1;
+          if (on) {
+            allowedCount++;
+            if (TOKENS[i].lg > bestLg) { bestLg = TOKENS[i].lg; bestIdx = i; }
+          }
+        }
+        bmGrid.innerHTML = "";
+        TOKENS.forEach((tk, i) => {
+          const on = ((bmMask >>> i) & 1) === 1;
+          const isWin = i === bestIdx;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "bm-cell " + (isWin ? "winner" : on ? "allow" : "ban");
+          btn.innerHTML =
+            `<div class="bm-idx">bit ${i}</div>` +
+            `<div class="bm-tok">${tk.s}</div>` +
+            `<div class="bm-val">${on ? tk.lg.toFixed(1) : "-inf"}</div>`;
+          btn.addEventListener("click", () => {
+            bmMask = (bmMask ^ (1 << i)) >>> 0;
+            bmBtns.forEach((b) => b.className = "demo-btn");
+            renderBitmask(`手动翻转 bit ${i}（token ${tk.s}）：当前 bit = ${(bmMask >>> i) & 1}，核内按 (mask_word >> ${i}) & 1 决定保留 ${tk.lg.toFixed(1)} 或置 -inf。`);
+          });
+          bmGrid.appendChild(btn);
+        });
+
+        const hex = "0x" + bmMask.toString(16).toUpperCase().padStart(8, "0");
+        bmReadout.innerHTML =
+          `<div class="tl-stat"><div class="tl-stat-k">打包 int32 Word (LSB-first)</div><div class="tl-stat-v">${hex}</div></div>` +
+          `<div class="tl-stat"><div class="tl-stat-k">放行 / 屏蔽 Token 数</div><div class="tl-stat-v ${allowedCount > 0 ? "ok" : "bad"}">${allowedCount} 放行 / ${32 - allowedCount} 置 -inf</div></div>` +
+          `<div class="tl-stat"><div class="tl-stat-k">本地分片 Greedy 赢家</div><div class="tl-stat-v ${bestIdx >= 0 ? "ok" : "bad"}">${bestIdx >= 0 ? `${TOKENS[bestIdx].s} (${bestLg.toFixed(1)})` : "无合法 token!"}</div></div>`;
+        bmCap.textContent = customNote || "";
+      }
+
+      bmBtns.forEach((b) => b.addEventListener("click", () => loadPreset(b.dataset.bmPreset)));
+      loadPreset("key");
+    })();
+  </script>
+</body>
+</html>

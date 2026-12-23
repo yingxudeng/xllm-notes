@@ -5,8 +5,15 @@
   <link href="https://yingxudeng.github.io/xllm-notes/feed.xml" rel="self" type="application/atom+xml"/>
   <link href="https://yingxudeng.github.io/xllm-notes/" rel="alternate" type="text/html"/>
   <id>https://yingxudeng.github.io/xllm-notes/</id>
-  <updated>2026-12-19T00:00:00Z</updated>
+  <updated>2026-12-23T00:00:00Z</updated>
   <author><name>Yingxu Deng</name></author>
+  <entry>
+    <title>MTP3 + XGrammar 零开销约束解码</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/notes/mtp3-xgrammar-constrained-decoding/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/notes/mtp3-xgrammar-constrained-decoding/</id>
+    <updated>2026-12-23T00:00:00Z</updated>
+    <summary>TP4 分片核内单条 Select 直吃 LSB-first int32 bitmask 消灭全词表 AllGather、零 Fork 回滚 + 延迟异步构图 100% 藏进 Target Validate 背后，附双轨时间轴与 bitmask 交互演示（额外开销 0–1.2%）。</summary>
+  </entry>
   <entry>
     <title>LLM 混合模型显存与 Roofline 估算器</title>
     <link href="https://yingxudeng.github.io/xllm-notes/tools/roofline-memory-calc/" rel="alternate" type="text/html"/>
