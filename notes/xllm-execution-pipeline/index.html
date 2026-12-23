@@ -84,7 +84,7 @@
       <section id="overview">
         <h2>0. 一页全景</h2>
         <p>
-          从 scheduler 攒出一个 batch，到把采样结果写回 sequence，中间是一条清晰的四段流水线。先在下面交互图里切换模式并点选任意阶段，建立整体流向：
+          从 scheduler 攒出一个 batch，到把采样结果写回 sequence，中间是一条清晰的四段流水线（对应源码目录 <code>xllm/core/runtime/</code> 与 <code>xllm/core/framework/batch/</code>，2026-07 主干基线）。先在下面交互图里切换模式并点选任意阶段，建立整体流向：
         </p>
 
         <div class="demo-box" id="pipe-demo">
@@ -211,11 +211,11 @@
         <ol>
           <li><strong><code>processed_input = prep_for_device.to(device_, dtype_)</code></strong>：整个 ForwardInput 一次性 H2D。</li>
           <li><code>ensure_forward_input_device_tensors</code>：补齐 device 张量。</li>
-          <li><strong>CP prefill 侧</strong>（<code>cp_size &gt; 1</code> 且非 decode）：prefill 输入准备、CP/EP padding、KV split 重映射（非幂等，靠 <code>!cp_partitioned</code> 保证只跑一次）。</li>
+          <li><strong><span class="term" data-tip="Context Parallel：长序列上下文并行，按序列维切分 prompt 跨卡计算">CP</span> prefill 侧</strong>（<code>cp_size &gt; 1</code> 且非 decode）：prefill 输入准备、CP/<span class="term" data-tip="Expert Parallel：MoE 专家并行">EP</span> padding、KV split 重映射（非幂等，靠 <code>!cp_partitioned</code> 保证只跑一次）。</li>
           <li>空 shard 造假输入，避免多卡某 rank 空批挂住集合通信。</li>
           <li><strong><code>apply_kv_block_swaps</code></strong>：换页 / 拷贝。</li>
-          <li><strong>MLA</strong>：chunked prefill 下的 prefix-cache 输入准备。</li>
-          <li><strong>DP/EP padding</strong>。</li>
+          <li><strong><span class="term" data-tip="Multi-head Latent Attention：DeepSeek 系列采用的压缩 KV 潜空间注意力结构">MLA</span></strong>：chunked prefill 下的 prefix-cache 输入准备。</li>
+          <li><strong><span class="term" data-tip="Data Parallel：数据并行，各 DP rank 独立调度请求批次">DP</span>/EP padding</strong>。</li>
           <li><strong>模型专有 device 侧准备</strong>：例如线性注意力（GDN）类模型在此恢复 recurrent state slot。</li>
         </ol>
         <div class="callout warning">
@@ -234,7 +234,7 @@
 
         <h3>4.2 ACL Graph</h3>
         <p><strong>何时用 graph</strong>（否则 eager fallback）：decode 阶段，或 spec-verify + chunked prefill 的特定模型。fallback 条件包括：普通 chunked prefill、单层模型、DP 多 rank 非全 decode、batch 超过 decode 上限、序列超过最大位置。</p>
-        <p><strong>bucket 分桶</strong>：按 num_tokens 归入 1 / 2 / 4 / 8 / 向上取整到 16 的倍数；关闭 padding 时每个真实 token 数独立建图。</p>
+        <p><strong>bucket 分桶</strong>：默认按 <code>num_tokens</code> 归入 1 / 2 / 4 / 8 / 向上取整到 16 的倍数；关闭 padding 时每个真实 token 数独立建图（后续版本已抽出独立的 <code>acl_graph_bucket_policy.h</code> / <code>decode_graph_bucket.cpp</code>，并支持通过 <code>--graph_capture_sizes</code> 定制热区稠密桶，减少静态核冷启耗时）。</p>
         <pre class="ascii"><code>capture（首次遇到某 bucket key）:
   1. 把 tokens/positions/block_tables 等拷进预分配的持久 buffer，
      返回引用这些固定地址的 graph_params
@@ -287,9 +287,9 @@ replay（命中 bucket）:
         </ul>
         <h3>接受 / 拒绝</h3>
         <ul>
-          <li>随机路径：<code>acceptance_prob = target_p / draft_p</code>，逐位与 uniform 比；拒绝则从 <code>recovered_probs = max(0, target_p - draft_p)</code> 归一重采。greedy 直接比 argmax。</li>
+          <li>随机路径：<code>acceptance_prob = min(1, target_p / draft_p)</code>，逐位与 uniform 比；拒绝则从 <code>recovered_probs = max(0, target_p - draft_p)</code> 归一重采。greedy 直接比 argmax。</li>
           <li><strong>bonus token</strong> = target 对最后一个 validate position 的采样，无条件附在接受串末。</li>
-          <li>accepted tokens + embeddings 写回 <code>EmbeddingCache</code>，供下一 step draft 用。KV slot 级回滚由 scheduler 按实际 accepted 数处理，worker 代码无显式 rollback。</li>
+          <li>accepted tokens + embeddings 写回 <code>EmbeddingCache</code>，供下一 step draft 用。对标准 KV 注意力，KV slot 级回滚由 scheduler 按实际 accepted 数推进，worker 代码无显式 rollback（混合线性注意力如 GDN/KDA 因原地覆写递推态，需在 worker 侧配合 ReplaySSM 事务窗口管理回滚，详见 <a href="../../reports/glm53-replayssm-ring-design/">GLM-5.3 ReplaySSM 设计对比</a>）。</li>
         </ul>
       </section>
 

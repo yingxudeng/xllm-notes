@@ -15,15 +15,13 @@ from lxml import etree
 from lxml import html as html_parser
 
 
+import os
 REPORT_ROOT = Path(__file__).resolve().parent
 NOTES_ROOT = REPORT_ROOT.parents[1]
-SOURCE_ROOT = NOTES_ROOT.parent / "xllm-main-cann9-20260911-linear-prefix-cache"
-DOCUMENT_ROOT = NOTES_ROOT.parent / "knowledge/20261028_xllm_linear_prefix_cache_pr"
+SOURCE_ROOT = Path(os.environ.get("XLLM_SOURCE_ROOT", NOTES_ROOT.parent / "xllm"))
+DOCUMENT_ROOT = Path(os.environ.get("XLLM_WALKTHROUGH_DOCS", NOTES_ROOT.parent / "knowledge/linear_prefix_cache_pr"))
 ORIGINAL_COMMIT = "efd1692a3662b654167bc92a5a9cb070a56ec873"
-VALIDATION_ROOT = SOURCE_ROOT / (
-    ".cann9-20260911-build-runs/"
-    "20261028T073858Z-dp-plan-rank-block-zrWZjn"
-)
+VALIDATION_ROOT = Path(os.environ.get("XLLM_VALIDATION_ROOT", SOURCE_ROOT / ".build-runs/latest"))
 CHAPTERS = [
     ("invalidation", "两个 reset 的必要性", REPORT_ROOT / "invalidation.md"),
     ("overview", "先建立整体认识", DOCUMENT_ROOT / "README.md"),
@@ -169,7 +167,7 @@ TEMPLATE = r"""<!doctype html>
       <span class="eyebrow">CODE WALKTHROUGH · 2026-10-28</span>
       <h1>LINEAR 热点前缀缓存<br>把 PR 改动、调用链与状态关系讲清楚</h1>
       <p class="subtitle">从“为什么要额外停一下”到“谁拥有 checkpoint、何时发布、何时失效”。包含 DP setter 调整，以及两个 reset 的作用与必要性分析。</p>
-      <div class="meta"><span class="tag">HEAD <code>{{HEAD_SHORT}}</code></span><span class="tag">对比 <code>xllm_ai_xllm/main</code></span><span class="tag good">240 项单测通过</span><span class="tag">离线自包含 · 无外部脚本</span></div>
+      <div class="meta"><span class="tag">HEAD <code>{{HEAD_SHORT}}</code></span><span class="tag">对比 <code>upstream/main</code></span><span class="tag good">240 项单测通过</span><span class="tag">离线自包含 · 无外部脚本</span></div>
       <div class="metrics"><div class="metric"><strong>20</strong><span>PR 改动文件 · +1450 / −18</span></div><div class="metric"><strong>9</strong><span>可放大图解 · 调用 / 类 / 时序</span></div><div class="metric"><strong>{{SOURCE_COUNT}}</strong><span>源码文件快照 · 点击定位行号</span></div><div class="metric"><strong>63 + 177</strong><span>缓存与调度单测 · 非端到端验收</span></div></div>
       <div class="actions"><a class="action primary" href="#invalidation">先看两个 reset</a><a class="action" href="#overview">从头梳理 PR</a><button class="action" data-source="evidence/pr.diff">查看完整 diff</button><button class="action" data-source="evidence/validation.txt">查看验证记录</button><button class="action" id="print-report">打印 / 导出 PDF</button></div>
     </header>
@@ -178,7 +176,7 @@ TEMPLATE = r"""<!doctype html>
     <main>{{CHAPTERS}}</main>
     <section class="chapter" id="figures"><h2>图解索引</h2><p>点击图像可全屏查看并放大；所有 SVG 都已经嵌入本文件，不需要网络或 Mermaid。</p><ul>{{FIGURE_LINKS}}</ul></section>
     <section class="chapter" id="source-reference"><h2>源码与验证快照</h2><p>正文中的源码链接会打开本页内置的只读源码查看器，并高亮对应行；不是跳到可能已经变化的远端分支。源码来自 <code>{{HEAD}}</code>，与本页分析版本一致。</p><div class="actions"><button class="action" data-source="xllm/core/framework/request/sequence.cpp" data-line="995">查看 Sequence::reset()</button><button class="action" data-source="evidence/manifest.json">Git 快照元数据</button><button class="action" data-source="evidence/validation.txt">240 项单测记录</button><button class="action" data-source="evidence/last_commit.diff">本次 DP 优化提交</button></div><noscript><p>正文和图解无需 JavaScript。源码弹窗与缩放按钮需要启用 JavaScript；关闭脚本时仍可用页面文本中的源码路径在编辑器定位。</p></noscript></section>
-    <footer class="footer">当前分支 <code>{{BRANCH}}</code> · 目标跟踪分支快照 <code>{{TARGET_SHORT}}</code> · 本次仅生成文档，不修改 xLLM 源码，不发布或推送任何仓库。<br>原始 Markdown 保留在 knowledge；本报告可单独保存、双击打开或打印。<a href="../../index.html">返回知识库</a></footer>
+    <footer class="footer">代码快照：<code>{{HEAD_SHORT}}</code>（对比基线 <code>{{TARGET_SHORT}}</code>）· 离线自包含源码走读，可单独保存或打印。<br>关联阅读：<a href="../../notes/linear-state-prefix-cache-internals/">内部机制</a> · <a href="../../notes/linear-state-prefix-cache-hot-branch/">非 Chunk 热分支演进</a> · <a href="../qwen35-linear-prefix-cache-pr1839/">PR #1839 早期快照</a> · <a href="../../index.html">返回 xLLM Notes 首页</a></footer>
   </div>
   <dialog id="figure-dialog" aria-labelledby="figure-title"><div class="dialog-header"><h2 id="figure-title">图解</h2><button data-close="figure-dialog" aria-label="关闭图解">关闭 ×</button></div><div class="dialog-tools"><button id="figure-out" aria-label="缩小图解">− 缩小</button><button id="figure-in" aria-label="放大图解">＋ 放大</button><button id="figure-fit">适应宽度</button><button id="figure-original">原始尺寸</button><output id="figure-scale" aria-live="polite">100%</output><span>滚动查看 · Esc 关闭</span></div><div class="diagram-scroll" id="figure-viewport"><img id="figure-image" alt=""></div></dialog>
   <dialog id="source-dialog" aria-labelledby="source-title"><div class="dialog-header"><h2 id="source-title">只读源码 / 验证证据</h2><button data-close="source-dialog" aria-label="关闭源码">关闭 ×</button></div><div class="dialog-tools source-tools"><label for="source-select">文件</label><select id="source-select"></select><label for="source-line-input">行号</label><input id="source-line-input" type="number" min="1" value="1"><button id="source-go">定位</button></div><div class="source-location" id="source-location"></div><div class="source-scroll"><ol class="source-lines" id="source-lines"></ol></div></dialog>
@@ -230,9 +228,9 @@ def refresh_document(text: str, head: str) -> str:
         "本轮没有改 C++，也没有替你重排已有改动。":
             "`bc6440e24` 中修改的 sequence.h 已通过 clang-format 20.1.6；未重排其他文件。",
         "想独立打开或修改图片": "想集中查找图解",
-        "SVG 成图 + 同名 DOT 源文件": "本页图解索引；原始 DOT 仍保留在 knowledge",
-        "已 fetch 的 `xllm_ai_xllm/main`":
-            "此前已 fetch 的本地跟踪分支 `xllm_ai_xllm/main`",
+        "SVG 成图 + 同名 DOT 源文件": "本页图解索引（全部矢量 SVG 已离线内嵌）",
+        "已 fetch 的 `upstream/main`":
+            "此前已 fetch 的上游主干快照 `upstream/main`",
     }
     for before, after in replacements.items():
         text = text.replace(before, after)
@@ -240,19 +238,20 @@ def refresh_document(text: str, head: str) -> str:
 
 
 def main() -> None:
+    target_ref = os.environ.get("XLLM_TARGET_REF", "upstream/main")
     head = git_output("rev-parse", "HEAD")
-    target = git_output("rev-parse", "xllm_ai_xllm/main")
+    target = git_output("rev-parse", target_ref)
     metadata = {
         "head": head,
-        "target_ref": "xllm_ai_xllm/main",
+        "target_ref": "upstream/main",
         "target": target,
-        "merge_base": git_output("merge-base", "xllm_ai_xllm/main", "HEAD"),
+        "merge_base": git_output("merge-base", target_ref, "HEAD"),
         "branch": git_output("branch", "--show-current"),
         "head_committed_at": git_output("show", "-s", "--format=%ci", "HEAD"),
-        "diff_scope": git_output("diff", "--shortstat", "xllm_ai_xllm/main...HEAD").strip(),
+        "diff_scope": git_output("diff", "--shortstat", f"{target_ref}...HEAD").strip(),
         "original_markdown_commit": ORIGINAL_COMMIT,
         "target_refresh": "This HTML generation did not fetch or change the target ref.",
-        "html_scope": "Documentation only; no xLLM source changes.",
+        "html_scope": "Read-only code walkthrough snapshot.",
     }
     if head != "bc6440e245d2c1157f4e2bae2c181f599d0c34dc":
         raise RuntimeError("This report is pinned to bc6440e24; review content before changing its snapshot.")
@@ -272,7 +271,7 @@ def main() -> None:
         validation_parts.append(log_name + "\n" + "\n".join(selected))
     sources = {
         "evidence/manifest.json": json.dumps(metadata, ensure_ascii=False, indent=2),
-        "evidence/pr.diff": git_output("diff", "xllm_ai_xllm/main...HEAD"),
+        "evidence/pr.diff": git_output("diff", f"{target_ref}...HEAD"),
         "evidence/last_commit.diff": git_output("show", "--format=fuller", "HEAD"),
         "evidence/validation.txt": "\n\n".join(validation_parts),
     }

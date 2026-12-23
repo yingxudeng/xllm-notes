@@ -43,7 +43,7 @@
       <div class="eyebrow">Knowledge · Linear-State Cache</div>
       <h1>Linear-State Prefix Cache 内部机制</h1>
       <p class="subtitle">
-        GDN 类线性注意力模型的 recurrent state 无法像 KV block 那样零拷贝共享。这篇讲 prefix cache 如何用「零拷贝换手（promotion）save + worker 侧拷贝 restore」这对不对称操作绕过限制，以及 scheduler↔worker 之间那个四字段契约结构体每个字段的必要性。
+        GDN 类线性注意力模型的 recurrent state 无法像 KV block 那样零拷贝共享。这篇讲 prefix cache 如何用「零拷贝换手（promotion）save + worker 侧拷贝 restore」这对不对称操作绕过限制，以及原型阶段 <code>LinearStateCacheOp</code>（live slot + 两组对称 hash / slot_id）如何在后续 PR #1839 中收敛出干净的 IPC 边界。
       </p>
       <div class="meta">
         <span class="tag accent">Note</span>
@@ -61,7 +61,7 @@
       <a href="#save">save · promotion</a>
       <a href="#restore">restore · worker 拷贝</a>
       <a href="#initialized">冷暖位</a>
-      <a href="#contract">四字段契约</a>
+      <a href="#contract">五字段契约与演进</a>
       <a href="#pipeline">四阶段流水线</a>
     </nav>
 
@@ -93,10 +93,7 @@
           一句话：<strong>save 侧靠 scheduler 零拷贝换手，restore 侧靠 worker 真拷贝</strong>——两半不对称，是本文所有细节的根源。
         </p>
         <div class="callout">
-          本文对应已发布的设计报告
-          <a href="../../reports/qwen35-linear-prefix-cache-pr1839/">Qwen3.5 Linear-State Prefix Cache（PR #1839）</a>；
-          block / slot 管理背景见 <a href="../kv-cache-block-management/">KV Cache Block 管理架构</a>；
-          整体执行流见 <a href="../xllm-execution-pipeline/">xLLM 推理执行主干</a>。
+          <strong>系列演进定位（避免跨篇混淆）：</strong>本文拆解的是 <strong>2026-07 初版原型架构</strong>（<code>LinearStatePrefixCache</code> 内持 <code>SingleBlockManager slots_</code>，且 <code>LinearStateCacheOp</code> 在同一结构体内承载逻辑 hash 与物理 slot_id）。随后在 <a href="../../reports/qwen35-linear-prefix-cache-pr1839/">PR #1839 重构</a> 中，该逻辑被并入 <code>CompositeBlockManager</code> 的 LINEAR leaf，并把 hash 查表与延迟换手彻底留在 scheduler 内部，跨进程 IPC 的 <code>LinearStateCacheOp</code> 由此精简为 3 字段（不再跨进程传 hash）；最新热分支准入与 <code>generation</code> 机制见 <a href="../linear-state-prefix-cache-hot-branch/">非 Chunk 热分支与尾块缓存</a>。
         </div>
       </section>
 
@@ -251,7 +248,7 @@
 
         <h3>4.3 跨层拷贝与跨流衔接</h3>
         <p>
-          拷贝遍历所有层：对每个 linear 层，把 conv cache 的 src slot 拷进 dst slot；ssm 按 checkpoint stride 做 <code>narrow().copy_()</code>。纯 attention 层（conv/ssm 未定义）跳过。若一层都没拷到，说明「有 linear 层」这个不变量破了，当作软失败回退冷启，不崩服务。
+          拷贝遍历所有层：对每个 linear 层，把 conv cache 的 src slot 拷进 dst slot；ssm 张量若每个逻辑槽位沿 slot 维占用 <code>checkpoint_stride</code> 个连续切片，则按 <code>narrow(0, slot_id * stride, stride).copy_(...)</code> 拷贝。纯 attention 层（conv/ssm 未定义）跳过。若一层都没拷到，说明「有 linear 层」这个不变量破了，当作软失败回退冷启，不崩服务。
         </p>
         <p>
           这条拷贝 enqueue 在 worker 的 prepare stream 上，<strong>不在此处做 host sync</strong>；caller 负责在 forward 消费这些 slot 前插一个 stream-event barrier。这与 KV cache 侧的 H2D 写入同构（都在 prepare stream、都靠 event 与 forward 衔接），不是 linear-state 独有的额外等待。
@@ -286,9 +283,9 @@
       </section>
 
       <section id="contract">
-        <h2>6. scheduler↔worker 契约：四字段结构体</h2>
+        <h2>6. 调度与执行契约：五字段结构体（与 PR #1839 精简对比）</h2>
         <p>
-          <code>LinearStateCacheOp</code> 是<strong>每个 batch row 一个</strong>的小结构体，是 scheduler 把「这一行该不该 restore / 该不该 save、源/目标物理 slot 是谁」传给 worker 的唯一载体。它在 scheduler 侧构造，随 model input params 发到 worker 执行。四个核心字段是两组对称的 hash + slot_id：
+          在初版原型里，<code>LinearStateCacheOp</code> 是<strong>每个 batch row 一个</strong>的五字段结构体（1 个 <code>linear_state_id</code> + 两组对称的 <code>hash / slot_id</code>），横跨 BUILD → RESOLVE → FORWARD → COMMIT 四阶段流转：
         </p>
         <pre><code class="language-cpp">struct LinearStateCacheOp {
   // 这一行的 live slot（本步覆写目标）
@@ -324,7 +321,7 @@
           反过来也不能「只留 hash 删 slot_id」：worker 是 thin executor，跨层拷贝要的是具体整数 slot 号，而且 worker <strong>不持有</strong> <code>hash → slot</code> 映射（那在 scheduler 侧）。必须把 scheduler 解析好的 slot_id 传过去。
         </p>
         <div class="callout">
-          <strong>分层本质：</strong><code>hash</code> = 逻辑 / 内容层标识，跨请求跨时间稳定，是 cache 的键，scheduler 用它内容寻址；<code>slot_id</code> = 物理层标识，某次具体分配的瞬时结果，worker 用它做物理操作。scheduler（逻辑寻址）与 worker（物理执行）是分离主体，两层标识都得有。
+          <strong>分层本质与 PR #1839 演进：</strong><code>hash</code> = 逻辑 / 内容层标识（scheduler 用它内容寻址），<code>slot_id</code> = 物理层标识（worker 用它做物理拷贝）。<strong>两层标识在系统内部缺一不可</strong>——原型版把它们放在同一个 5 字段结构体里横跨四阶段传递；后续 <a href="../../reports/qwen35-linear-prefix-cache-pr1839/#apis">PR #1839</a> 把 hash 查表与延迟 promotion 彻底封装进 scheduler 侧的 <code>LinearStateBlockManager</code>，于是真正跨 IPC 发给 worker 的 <code>LinearStateCacheOp</code> 得以精简为 3 字段（<code>linear_state_id</code>、<code>restore_requested</code>、<code>restore_src_slot_id</code>），逻辑层与物理层的分工不变，但 IPC 边界更干净。
         </div>
 
         <h3>6.2 唯一可商榷的字段：save_dst_slot_id</h3>
@@ -392,7 +389,7 @@
 
         <h3>7.2 结论</h3>
         <p>
-          <code>hash</code> 是 scheduler 做内容寻址的查询键 / cache 键（build 阶段唯一能提供的信息，且兼任 restore/save 请求标志），<code>slot_id</code> 是 scheduler 用 hash 查表后回填、传给 worker 做物理拷贝的执行参数——因（hash）与果（slot_id）、逻辑层与物理层、调度主体与执行主体，缺一不可。真要精简，只有 <code>save_dst_slot_id</code> 像个可优化的 flag，但那和「用 slot id 取代 hash」是两回事。
+          <strong>总结：</strong>在逻辑上，<code>hash</code>（scheduler 内容寻址的因）与 <code>slot_id</code>（worker 物理拷贝的果）缺一不可；在工程边界上，只要把 resolve 与延迟 save 完全收口在 scheduler 内部，跨进程 IPC 就只需传解析好的 3 字段（PR #1839 的演进正是这一步解耦的自然结果）。
         </p>
       </section>
       <div class="series-nav">

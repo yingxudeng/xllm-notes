@@ -60,7 +60,7 @@
         <a class="card" href="notes/linear-state-prefix-cache-hot-branch/">
           <div class="card-title">Linear-State 非 Chunk 热分支与尾块缓存</div>
           <p class="card-desc">
-            block-aligned 两次观察准入与尾块保存（附 A→B→C 步进演示）、D 节点 block-size hash 域约束、Flat → 64-Shard → 压缩 Radix 演进，以及缓存 reset 时的 generation 失效代号机制。
+            block-aligned 两次观察准入与尾块保存（附 A→B 变热→C 补点→D 命中步进演示）、D 节点 block-size hash 域约束、从 Radix 原型收敛到 65,536 Policy 的演进，以及缓存 reset 时的 generation 失效代号机制。
           </p>
           <div class="card-meta">
             <span class="badge interactive">交互演示</span>
@@ -94,7 +94,7 @@
         <a class="card" href="notes/linear-state-prefix-cache-internals/">
           <div class="card-title">Linear-State Prefix Cache 内部机制</div>
           <p class="card-desc">
-            GDN recurrent state 无法零拷贝共享：save 走 scheduler 零拷贝换手（promotion），restore 走 worker 侧真拷贝，附四字段 scheduler↔worker 契约全流程交互追踪器。
+            GDN recurrent state 无法零拷贝共享：save 走 scheduler 零拷贝换手（promotion），restore 走 worker 侧真拷贝，附五字段原型契约（及 PR #1839 精简 3 字段 IPC 演进）全流程交互追踪器。
           </p>
           <div class="card-meta">
             <span class="badge interactive">交互演示</span>
@@ -111,9 +111,9 @@
       <p class="section-note">围绕某个特性或 PR 的一次性快照：架构、工作流、接口、验证与风险。</p>
       <div class="cards">
         <a class="card" href="reports/linear-prefix-cache-pr-walkthrough/index.html">
-          <div class="card-title">LINEAR 热点前缀缓存：当前 PR 图解</div>
+          <div class="card-title">LINEAR 热点前缀缓存：PR 源码走读</div>
           <p class="card-desc">
-            相较 xllm_ai_xllm/main 的改动、调用链与类关系；9 张可放大图解、内嵌源码定位，以及 DP 计划校验和两个 reset 的必要性分析。无需联网，直接打开可读。
+            相较 upstream/main 的改动、调用链与类关系；9 张可放大离线图解、内嵌只读源码定位，以及 DP 计划校验和两个 reset 的必要性分析。无需联网，直接打开可读。
           </p>
           <div class="card-meta">
             <span class="badge interactive">交互源码</span>
@@ -155,7 +155,7 @@
         <a class="card" href="tools/roofline-memory-calc/">
           <div class="card-title">LLM 混合模型显存与 Roofline 估算器</div>
           <p class="card-desc">
-            支持 Qwen3.5-27B / 35B-A3B / Dense-32B 与自定义模型、Ascend 910 A3 / H100 / H20 / B200；实时计算单卡 HBM 拆分、192 MiB L2 脏驱逐交叉点、Decode 理论下界与动态 Roofline 曲线。
+            支持 Qwen3.5-27B / 35B-A3B / Dense-32B 与自定义模型、Ascend 910 A3 / H100 / H20 / B200；区分 BF16 / W8A8 / W4A16 算力上限、MTP 几何接受率与 MoE 专家并集，实时计算 HBM、L2 拐点与动态 Roofline 曲线。
           </p>
           <div class="card-meta">
             <span class="badge interactive">交互计算器</span>

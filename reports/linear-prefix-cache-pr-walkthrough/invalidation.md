@@ -110,7 +110,7 @@ void Sequence::reset() {
 
 ## 5. 已有验证与尚未验证的边界
 
-- `bc6440e24` 提交的源文件与刚才验证过的内容一致：`block_test` 63 项、`scheduler_test` 177 项，共 **240 项通过**。
+- `bc6440e24` 提交的 `sequence.h` SHA-256 与回归日志（基于前序 `efd1692a` 叠加相同改动）完全一致：`block_test` 63 项、`scheduler_test` 177 项，共 **240 项通过**。
 - 包含跨 DP 计划隔离、cache reset、Sequence reset、prompt 改写契约，以及热点切分 / 后续命中的相关用例。
 - 在 CANN 9 回归容器内运行；本页内嵌了本次构建 manifest 和关键结果，见 [验证记录](evidence:validation.txt)。
 - **未执行“删除这两处 reset 后”的回归；未完成 NPU 模型端到端精度 / 性能验收。**静态推导、单测契约和实际性能发生频率，是三种不同证据。

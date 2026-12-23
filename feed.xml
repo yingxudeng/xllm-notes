@@ -12,7 +12,7 @@
     <link href="https://yingxudeng.github.io/xllm-notes/tools/roofline-memory-calc/" rel="alternate" type="text/html"/>
     <id>https://yingxudeng.github.io/xllm-notes/tools/roofline-memory-calc/</id>
     <updated>2026-12-19T00:00:00Z</updated>
-    <summary>支持 Qwen3.5-27B / 35B-A3B / Dense-32B 与自定义模型、Ascend 910 A3 / H100 / H20 / B200；实时计算单卡 HBM 拆分、192 MiB L2 脏驱逐交叉点、Decode 理论下界与动态 Roofline 曲线。</summary>
+    <summary>支持 Qwen3.5-27B / 35B-A3B / Dense-32B 与自定义模型、Ascend 910 A3 / H100 / H20 / B200；区分 BF16 / W8A8 / W4A16 算力上限、MTP 几何接受率与 MoE 专家并集，实时计算 HBM、L2 拐点与动态 Roofline 曲线。</summary>
   </entry>
   <entry>
     <title>Ascend 910 A3 / CANN 9 排障速查卡</title>
@@ -29,18 +29,18 @@
     <summary>CANN 9.0/9.1 真机调优踩坑实录：aclrtNotify 1-bit 静默死锁步进演示、192 MiB L2 脏驱逐模拟、单卡微基准误判 4-Die HCCS、16 KiB AIV I-Cache 与 507028，以及可筛选的 10 项已证伪方向清单。</summary>
   </entry>
   <entry>
-    <title>LINEAR 热点前缀缓存：当前 PR 图解</title>
+    <title>LINEAR 热点前缀缓存：PR 源码走读</title>
     <link href="https://yingxudeng.github.io/xllm-notes/reports/linear-prefix-cache-pr-walkthrough/index.html" rel="alternate" type="text/html"/>
     <id>https://yingxudeng.github.io/xllm-notes/reports/linear-prefix-cache-pr-walkthrough/index.html</id>
     <updated>2026-10-28T00:00:00Z</updated>
-    <summary>相较 xllm_ai_xllm/main 的改动、调用链与类关系；9 张可放大图解、内嵌源码定位，以及 DP 计划校验和两个 reset 的必要性分析。无需联网，直接打开可读。</summary>
+    <summary>相较 upstream/main 的改动、调用链与类关系；9 张可放大离线图解、内嵌只读源码定位，以及 DP 计划校验和两个 reset 的必要性分析。无需联网，直接打开可读。</summary>
   </entry>
   <entry>
     <title>Linear-State 非 Chunk 热分支与尾块缓存</title>
     <link href="https://yingxudeng.github.io/xllm-notes/notes/linear-state-prefix-cache-hot-branch/" rel="alternate" type="text/html"/>
     <id>https://yingxudeng.github.io/xllm-notes/notes/linear-state-prefix-cache-hot-branch/</id>
     <updated>2026-10-28T00:00:00Z</updated>
-    <summary>block-aligned 两次观察准入与尾块保存（附 A→B→C 步进演示）、D 节点 block-size hash 域约束、Flat → 64-Shard → 压缩 Radix 演进，以及缓存 reset 时的 generation 失效代号机制。</summary>
+    <summary>block-aligned 两次观察准入与尾块保存（附 A→B 变热→C 补点→D 命中步进演示）、D 节点 block-size hash 域约束、从 Radix 原型收敛到 65,536 Policy 的演进，以及缓存 reset 时的 generation 失效代号机制。</summary>
   </entry>
   <entry>
     <title>GLM-5.3 ReplaySSM 窗口与 Ring Buffer 架构对比</title>
@@ -68,7 +68,7 @@
     <link href="https://yingxudeng.github.io/xllm-notes/notes/linear-state-prefix-cache-internals/" rel="alternate" type="text/html"/>
     <id>https://yingxudeng.github.io/xllm-notes/notes/linear-state-prefix-cache-internals/</id>
     <updated>2026-07-08T00:00:00Z</updated>
-    <summary>GDN recurrent state 无法零拷贝共享：save 走 scheduler 零拷贝换手（promotion），restore 走 worker 侧真拷贝，附四字段 scheduler↔worker 契约全流程交互追踪器。</summary>
+    <summary>GDN recurrent state 无法零拷贝共享：save 走 scheduler 零拷贝换手（promotion），restore 走 worker 侧真拷贝，附五字段原型契约（及 PR #1839 精简 3 字段 IPC 演进）全流程交互追踪器。</summary>
   </entry>
   <entry>
     <title>KV Cache Block 管理架构</title>

@@ -58,7 +58,7 @@
       <div class="eyebrow">Note · Hybrid Prefix Cache · 2026-10</div>
       <h1>Linear-State 非 Chunk 热分支与尾块缓存</h1>
       <p class="subtitle">
-        早期线性前缀缓存只在稀疏 chunk 边界（如 8192）落盘，导致高频短前缀和请求尾部无法复用。本文梳理 block-aligned 热分支准入、尾块 checkpoint、D 节点 block-size hash 约束、索引演进（Flat → 64-Shard → 压缩 Radix Tree），以及缓存 reset 时的 <code>generation</code> 失效代号机制。
+        早期线性前缀缓存只在稀疏 chunk 边界（如 8192）落盘，导致高频短前缀和请求尾部无法复用。本文梳理 block-aligned 热分支准入（含 <code>A→B 变热→C 补点→D 命中</code> 步进演示）、尾块 checkpoint、D 节点 block-size hash 约束、从 Radix 原型收敛到 <code>LinearPrefixAdmissionPolicy</code> 的演进，以及缓存 reset 时的 <code>generation</code> 失效代号机制。
       </p>
       <div class="meta">
         <span class="tag accent">Note</span>
@@ -106,18 +106,19 @@
   LruIter  lru;                // 独立元数据 LRU 节点
 };</code></pre>
         <p>
-          点下面步进器看一条 4,096 token 共享前缀（总长 25,701，<code>chunk=8192</code>）如何经历冷请求观察、二次确认写入、第三次命中以及尾部复用：
+          点下面步进器看一条 4,096 token 共享前缀（总长 25,701，<code>chunk=8192</code>）在<strong>“完整 prompt 结束后才计票”</strong>的收敛语义下，如何经历冷观察、二次变热（CPU 计数）、第三次额外停点发布（NPU 写盘）、第四次首次命中，以及尾部完整块复用：
         </p>
 
         <!-- Interactive Demo: Hot-Branch Admission Stepper -->
         <div class="demo-box" id="adm-demo">
           <div class="demo-head">
-            <span class="demo-title">交互演示：非 Chunk 热分支准入与尾块命中 <span class="demo-badge">obs ≥ 2</span></span>
+            <span class="demo-title">交互演示：两次观察 → 一次补点 → 后续命中（<code>变热 ≠ 已缓存</code>） <span class="demo-badge">obs ≥ 2</span></span>
             <div class="demo-controls">
-              <button type="button" class="demo-btn active" data-adm-step="0">Req A（冷）</button>
-              <button type="button" class="demo-btn" data-adm-step="1">Req B（第 2 次观察）</button>
-              <button type="button" class="demo-btn" data-adm-step="2">Req C（命中热分支）</button>
-              <button type="button" class="demo-btn" data-adm-step="3">Tail-E（16383 尾块）</button>
+              <button type="button" class="demo-btn active" data-adm-step="0">Req A（第 1 票）</button>
+              <button type="button" class="demo-btn" data-adm-step="1">Req B（第 2 票变热）</button>
+              <button type="button" class="demo-btn" data-adm-step="2">Req C（补点发布）</button>
+              <button type="button" class="demo-btn" data-adm-step="3">Req D（命中热分支）</button>
+              <button type="button" class="demo-btn" data-adm-step="4">Tail-E（尾块复用）</button>
             </div>
           </div>
           <div class="demo-stage">
@@ -137,7 +138,7 @@
         </div>
 
         <div class="callout">
-          <strong>为什么阈值定为 2：</strong>同一个前缀第二次出现就说明有复用价值，且不要求后继 token 必须不同（因此完全相同的高频请求也能准入）；而一次性长请求只记 1 次观察，不会污染昂贵的 NPU recurrent-state 槽位。
+          <strong>两个关键边界：</strong>① <strong>为什么阈值定为 2：</strong>一次性长请求只记 1 票，不会污染昂贵的 NPU recurrent-state 槽位；同一前缀出现 2 次才说明有复用价值（不要求后继不同）。② <strong>为什么变热后还需第 3 次“补点”：</strong>因为计票发生在完整 prompt 结束后，Req B 在执行首段 <code>[0, 8192)</code> 时 4096 尚未变热，所以 Req B 结束后并不持有 4096 处的中间递推态；必须由下一次同前缀请求 Req C 在 4096 处额外停一下发布 checkpoint，Req D 起正式命中（对应单测 <code>HotFrontLinearPrefixStopsChunkAndHits</code>，详见 <a href="../../reports/linear-prefix-cache-pr-walkthrough/index.html#overview">PR 源码走读</a>）。
         </div>
       </section>
 
@@ -195,15 +196,16 @@
       </section>
 
       <section id="evolution">
-        <h2>5. 索引演进与实测汇总</h2>
-        <p>针对 1M 长上下文与多并发请求，admission 索引经历了三步演进（全部保持 block-size 链式 hash 语义不变）：</p>
+        <h2>5. 索引演进、PR 收敛与实测汇总</h2>
+        <p>围绕 1M 长上下文扩展性与上游可维护性，admission 索引经历了从原型探索到 PR 收敛的四个阶段（全程保持 block-size 链式 hash 语义不变）：</p>
         <ol>
-          <li><strong>Compact Flat Hash（基线）：</strong>每条 128 对齐非 chunk 位置存一个 <code>(token_count, count, lru)</code>，带全局有界 LRU。</li>
-          <li><strong>64-Shard 分片（<code>f7ff42a0c</code>）：</strong>候选按 hash 分到 64 个分片、按固定顺序加锁，避免单个 1M 请求独占全局锁。</li>
-          <li><strong>压缩 Radix Admission Tree（<code>79d1a6b30</code> / <code>ba64f2257</code>）：</strong>独立成模块，edge 压缩保存连续非 chunk hash 与计数；直接只读消费 <code>Sequence::block_hashes()</code> 不再分配候选 vector；已有路径在 shared-lock 下用 <code>atomic_ref</code> 递增，仅新路径/分裂/淘汰走独占锁。接入 <code>bvar</code> 监控常驻条目、超长 edge、淘汰计数与 probe hit/miss。</li>
+          <li><strong>Compact Flat Hash（探索原型）：</strong>每条 128 对齐非 chunk 位置存 <code>(token_count, count, lru)</code>，带全局有界 LRU（上限 <code>1&lt;&lt;20</code>）。</li>
+          <li><strong>64-Shard 分片（探索原型）：</strong>候选按 hash 分到 64 个分片、按固定顺序加锁，避免单个 1M 请求独占全局锁。</li>
+          <li><strong>压缩 Radix Admission Tree（探索原型，<code>branch_admission_radix_tree</code>）：</strong>edge 压缩保存连续非 chunk hash 与计数，直接只读消费 <code>Sequence::block_hashes()</code>；已有路径在 shared-lock 下用 <code>atomic_ref</code> 递增，接入 <span class="term" data-tip="Baidu/brpc 生态的高性能线程局部聚合指标库（xLLM 运行时监控底座）"><code>bvar</code></span> 监控常驻条目与淘汰计数。</li>
+          <li><strong>上游 PR 收敛版（<code>LinearPrefixAdmissionPolicy</code>，2026-10-28）：</strong>为了保持首版合入主干的最小 diff 与策略/资源解耦，收敛为每 DP 独立维护的轻量平铺有界 LRU（每 DP 上限 <code>65,536</code> 条目），严格将 <code>observe()</code> 放在完整 prompt 结束点（避免被抢占/半途终止的请求污染热度），形成清晰的 <code>A(第1票) → B(第2票变热) → C(补点发布) → D(命中)</code> 语义，并补齐 <code>generation_</code> 失效代号（逐行代码与 9 张调用图见 <a href="../../reports/linear-prefix-cache-pr-walkthrough/index.html">PR 源码走读</a>）。</li>
         </ol>
 
-        <h3>45 层完整模型 8 卡 TP（CANN 9, <code>chunk=8192</code>）端到端汇总</h3>
+        <h3>早期原型阶段实测汇总（GLM-5.3-Flash 45L，8 卡 TP，CANN 9，<code>chunk=8192</code>）</h3>
         <div class="table-wrap">
           <table>
             <thead>
@@ -211,10 +213,10 @@
             </thead>
             <tbody>
               <tr>
-                <td>非 chunk 热分支</td>
-                <td>25,701 tokens，前部 4,096 共享，<code>A → B → C</code></td>
-                <td><code>cached: 0 → 0 → 4096</code></td>
-                <td>Compact 与 Radix 版本冷启动复测一致</td>
+                <td>非 chunk 热分支（原型期）</td>
+                <td>25,701 tokens，前部 4,096 共享</td>
+                <td>原型期 <code>0 → 0 → 4096</code></td>
+                <td>原型期在二次到达即插入 pending 停点，第 3 次命中；上游收敛 PR 改为完成后计票，固定为第 3 次补点、第 4 次命中（单测验证）</td>
               </tr>
               <tr>
                 <td>Chunk + 尾块联合</td>
@@ -231,17 +233,20 @@
               <tr>
                 <td>1M 元数据扩展性</td>
                 <td>8 DP × 1,000,003 tokens（4-token block）</td>
-                <td>单路径约 <code>19 ms</code>；常驻受分片配额封顶</td>
+                <td>Radix 单路径约 <code>19 ms</code>；常驻受配额封顶</td>
                 <td>仅验 Host admission/hash 路径，非完整模型 1M NPU E2E</td>
               </tr>
               <tr>
-                <td>GSM8K 前 100 题</td>
+                <td>GSM8K 前 100 题（端到端冒烟）</td>
                 <td><code>temp=0</code>，cache-on vs cache-off 多轮对照</td>
                 <td>cache-on <code>0.93–0.96</code>；cache-off <code>0.94–0.95</code></td>
-                <td>两路自身均有 5–7 题跨轮波动，属 NPU/图执行重复性波动，非缓存引入；精度门禁需先固定图确定性</td>
+                <td>仅作端到端粗略冒烟（见下方精度验证边界说明）</td>
               </tr>
             </tbody>
           </table>
+        </div>
+        <div class="callout warning">
+          <strong>精度验证口径边界：</strong>上述 100 题 GSM8K 在 <code>temp=0</code> 下连 <code>cache-off</code> 自身也有 5–7 题跨轮波动（来自 NPU 并发合批/图执行重复性），因此<strong>不能把带 ±6% 噪声的端到端 benchmark 得分当成前缀缓存数学等价的充分证明</strong>；严格正确性门禁必须在固定确定性配置下，直接比对单请求 <strong>cold prefill vs cache-restore prefill 的 logits / hidden_states <code>max_abs_diff</code></strong>。
         </div>
         <p>
           此外，decode 侧补齐了能力查询 <code>supports_linear_state_restore()</code>：当普通 pool 不支持 host linear restore 时，空 decode 请求不会把 KV-only prefix 错挂到未初始化的 recurrent state 上，而是重新分配自己的 LINEAR slot。
@@ -351,47 +356,58 @@ APIService::do_wakeup() → LLMMaster::wakeup()
       const states = [
         {
           cards: [
-            { t: "Req A (25701)", v: "cached = 0", sub: "首次出现，全量计算", cls: "active" },
+            { t: "Req A (25701)", v: "cached = 0", sub: "首次出现，全量算完记第 1 票", cls: "active" },
             { t: "Req B (25701)", v: "待进入", sub: "共享前 4096 tok", cls: "" },
-            { t: "Req C (25701)", v: "待进入", sub: "共享前 4096 tok", cls: "" },
-            { t: "Tail-E (16383)", v: "待进入", sub: "验证最后完整块", cls: "" }
+            { t: "Req C (25701)", v: "待进入", sub: "将在 4096 补点", cls: "" },
+            { t: "Req D (25701)", v: "待进入", sub: "首次命中 4096", cls: "" }
           ],
-          meta: "hash(4096): obs = 1（未达阈值 2，不写入 NPU cache）",
+          meta: "hash(4096): obs = 1（冷观察，未达阈值 2）",
           cache: "chunk@8192, chunk@16384, tail@25600（无 4096）",
-          cap: "Step 1（Req A 冷启）：完整 prompt 结束后 observe_prefix_request() 扫描 128 对齐位置，把 hash(4096) 记为 obs=1，避免一次性请求占用昂贵 NPU 槽位。"
+          cap: "Step 1（Req A 记第 1 票）：完整 prompt 结束后 observe() 扫描 128 对齐位置，把 hash(4096) 记为 obs=1，避免一次性请求污染昂贵 NPU 槽位。"
         },
         {
           cards: [
-            { t: "Req A (25701)", v: "cached = 0", sub: "已建立 obs=1", cls: "" },
-            { t: "Req B (25701)", v: "cached = 0", sub: "第 2 次观察触发准入", cls: "active" },
-            { t: "Req C (25701)", v: "待进入", sub: "将命中 4096", cls: "" },
-            { t: "Tail-E (16383)", v: "待进入", sub: "验证最后完整块", cls: "" }
+            { t: "Req A (25701)", v: "cached = 0", sub: "obs 0 → 1", cls: "" },
+            { t: "Req B (25701)", v: "cached = 0", sub: "完成后 obs=2 变热，但尚未写盘！", cls: "active" },
+            { t: "Req C (25701)", v: "待进入", sub: "将作为补点者停在 4096", cls: "" },
+            { t: "Req D (25701)", v: "待进入", sub: "将首次命中 4096", cls: "" }
           ],
-          meta: "hash(4096): obs = 2（饱和达阈值 → 标记热点分支！）",
-          cache: "新增 checkpoint@4096（随 Req B 提交入池）+ 常规 chunk/tail",
-          cap: "Step 2（Req B 二次观察）：本次仍无历史 checkpoint 可恢复（cached=0），但 obs 升至 2 触发准入，将 4096 处的状态写入 LINEAR checkpoint 池。"
+          meta: "hash(4096): obs = 2（已标记热点！但仅在 CPU 策略表）",
+          cache: "仍无 checkpoint@4096（Req B 跑首段 8192 时未在 4096 停过）",
+          cap: "Step 2（Req B 变热 ≠ 已缓存）：Req B 跑 [0, 8192) 时 4096 还不是热点，不能拿 8192 的状态倒推 4096；完成后 observe() 将 obs 升至 2，仅在 CPU 热点表打标。"
         },
         {
           cards: [
-            { t: "Req A (25701)", v: "cached = 0", sub: "冷启观察", cls: "" },
-            { t: "Req B (25701)", v: "cached = 0", sub: "触发准入写盘", cls: "" },
-            { t: "Req C (25701)", v: "cached = 4096", sub: "命中非 chunk 热分支！", cls: "hit" },
-            { t: "Tail-E (16383)", v: "待进入", sub: "验证最后完整块", cls: "" }
+            { t: "Req A (25701)", v: "cached = 0", sub: "第 1 票", cls: "" },
+            { t: "Req B (25701)", v: "cached = 0", sub: "第 2 票（变热）", cls: "" },
+            { t: "Req C (25701)", v: "补点 @4096", sub: "cached=0，额外切停并发布", cls: "active" },
+            { t: "Req D (25701)", v: "待进入", sub: "即将命中 4096", cls: "" }
           ],
-          meta: "hash(4096): obs = 2（热分支，probe 命中刷新 LRU）",
-          cache: "checkpoint@4096 被 worker restore 拷进 Req C 的 live slot",
-          cap: "Step 3（Req C 命中）：尽管 4096 不是 8192 chunk 边界，Req C 直接恢复 4096 token 的 KV + LINEAR 状态，跳过前段重算。"
+          meta: "hash(4096): obs = 2（规划器命中热点 → 裁短首段 chunk 至 4096）",
+          cache: "新增 checkpoint@4096（Req C 切分 4096 + 后续段，换手发布入池！）",
+          cap: "Step 3（Req C 补点发布）：Req C 进入规划时发现 4096 已热，SchedulerPolicy 主动把首段 chunk 裁短到 4096，跑完即通过原有槽位轮转发布 checkpoint@4096。"
         },
         {
           cards: [
-            { t: "Req A (25701)", v: "cached = 0", sub: "冷启观察", cls: "" },
-            { t: "Req B (25701)", v: "cached = 0", sub: "触发准入写盘", cls: "" },
-            { t: "Req C (25701)", v: "cached = 4096", sub: "非 chunk 热分支命中", cls: "" },
+            { t: "Req A (25701)", v: "cached = 0", sub: "第 1 票", cls: "" },
+            { t: "Req B (25701)", v: "cached = 0", sub: "第 2 票变热", cls: "" },
+            { t: "Req C (25701)", v: "补点 @4096", sub: "发布 checkpoint", cls: "" },
+            { t: "Req D (25701)", v: "cached = 4096", sub: "正式命中非 chunk 热分支！", cls: "hit" }
+          ],
+          meta: "hash(4096): obs = 2（热分支持续活跃，probe 刷新 LRU）",
+          cache: "checkpoint@4096 由 worker restore 拷入 Req D 的私有 live slot",
+          cap: "Step 4（Req D 首次命中）：只要 KV 与 LINEAR 均未被逐出，Req D 直接联合恢复 4096 token 的状态并跳过前段重算，此后所有同前缀请求均持续受益。"
+        },
+        {
+          cards: [
+            { t: "Req A / B", v: "obs 1 → 2", sub: "热分支计票", cls: "" },
+            { t: "Req C", v: "补点发布", sub: "写入 @4096", cls: "" },
+            { t: "Req D", v: "cached = 4096", sub: "热分支命中", cls: "" },
             { t: "Tail-E (16383)", v: "cached = 16256", sub: "命中最后完整 128 块！", cls: "hit" }
           ],
-          meta: "尾块不依赖二次观察，prompt 完成即按 floor(16383/128)*128 保存",
+          meta: "尾块不依赖两次观察，prompt 完成即按 floor(16383/128)*128 保存",
           cache: "checkpoint@16256 恢复，仅重算末尾 127 个余数 token",
-          cap: "Step 4（Tail-E 尾块复用）：16383 token 请求在上一轮结束时已自动保存 16256 处完整块 checkpoint，再次到来直接复用 16256 token，仅算最后 127 token。"
+          cap: "Step 5（Tail-E 尾块复用）：16383 token 请求在上一轮结束时已自动保存 16256 处完整块 checkpoint，再次到来直接复用 16256 token，仅算最后 127 token。"
         }
       ];
 

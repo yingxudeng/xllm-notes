@@ -89,11 +89,11 @@
         <div class="grid">
           <div class="metric"><strong>4 rows</strong><span>当前窗口容量等于 verify width，不支持跨 verify 暂存未提交数据。</span></div>
           <div class="metric"><strong>SGLang</strong><span>KDA 同样是 fold-every-commit；关键提速点是 recurrent verify 内直接写 ring。</span></div>
-          <div class="metric"><strong>vLLM</strong><span>16-token 真循环 ring + 周期 flush，但配置明确拒绝 speculative decoding。</span></div>
-          <div class="metric"><strong>vLLM-Ascend</strong><span>仅做上游参数兼容，Ascend NPU 侧尚未实现 ReplaySSM kernel。</span></div>
+          <div class="metric"><strong>vLLM</strong><span>2026-10 快照时 Triton Mamba2 周期 ring 不支持 spec decode（后续上游已扩展 FlashInfer / KDA RecoverSSM）。</span></div>
+          <div class="metric"><strong>vLLM-Ascend</strong><span>2026-10 快照时仅做上游参数兼容，Ascend NPU 侧尚未实现 ReplaySSM kernel。</span></div>
         </div>
         <p>
-          因此“需不需要 ring”要拆成两个问题：第一，是否需要按 token 位置显式管理的 raw-input 事务窗口？需要，SGLang 已验证这是 MTP 下的正确语义。第二，现在是否需要 vLLM 那种跨多个 decode step 的周期性 circular flush？对投机解码，答案是<strong>暂不直接搬运</strong>——因为 verify 结果在 commit 前随时可能部分拒绝，事务回滚边界与单 token 普通 decode 完全不同。
+          因此“需不需要 ring”要拆成两个问题：第一，是否需要按 token 位置显式管理的 raw-input 事务窗口？需要，SGLang 已验证这是 MTP 下的正确语义。第二，现在是否需要周期性延迟 flush 的 circular ring？对投机解码，答案是<strong>先不盲搬单 token 的周期 flush</strong>——因为 verify 结果在 commit 前随时可能部分拒绝，事务回滚边界与单 token 普通 decode 完全不同（即便后续 vLLM 为 FlashInfer 开放了 spec decode，也严格限定 <code>replayssm_buffer_len &gt;= 1 + num_speculative_tokens</code> 并要求专用事务内核）。
         </p>
         <div class="callout">
           <strong>推荐路线：</strong>先把 4 行暂存升级为带显式 <code>valid_len / write_pos / generation</code> 的事务窗口，再把 raw ring 写入融合进 NPU recurrent verify（消除独立 <code>stage</code> launch 与 <code>contiguous()</code>）。等这条路径稳定后再评估容量 16/32 的周期性 flush。
@@ -103,40 +103,35 @@
       <section id="evidence">
         <h2>2. DFlash2 C1 端到端实测对比</h2>
         <p>
-          固定契约：GLM-5.3-Flash-W8A8、TP8/DP1/EP8、DFlash2 draft7、ACL Graph 与 schedule overlap 开启、prefix cache 开启、2048 输入 / 256 输出、EvalScope C1、Cache Hit = 0%。
+          固定契约：GLM-5.3-Flash-W8A8、TP8/DP1/EP8、<span class="term" data-tip="基于双流 draft 模型的 7 步草稿投机解码配置">DFlash2 draft7</span>、ACL Graph 与 schedule overlap 开启、prefix cache 开启、2048 输入 / 256 输出、<span class="term" data-tip="开源评测基准框架，此处 C1 表示单并发请求延迟测试">EvalScope C1</span>、Cache Hit = 0%。
         </p>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>路径</th><th class="num">Avg TPOT</th><th>说明与边界</th></tr>
+              <tr><th>路径（同为 C1 DFlash2 口径）</th><th class="num">Avg TPOT</th><th>说明与边界</th></tr>
             </thead>
             <tbody>
               <tr class="highlight">
                 <td>xLLM ReplaySSM（融合 compact state handoff）</td>
                 <td class="num"><strong>7.6 ms</strong></td>
-                <td>20/20，两次重复稳定，Cache Hit 0%；AOT fold 同步写 compact buffer 省去独立 <code>index_select</code></td>
+                <td>20/20 完成，两次重复稳定，Cache Hit 0%；<span class="term" data-tip="Ahead-Of-Time 预编译的 ReplaySSM 状态折叠算子">AOT fold</span> 同步写 compact buffer 省去独立 <code>index_select</code></td>
               </tr>
               <tr>
                 <td>xLLM 同版本，关闭 ReplaySSM</td>
                 <td class="num">14.7 – 15.1 ms</td>
-                <td>同二进制、同数据集、同参数对照</td>
+                <td>同二进制、同数据集、同参数开关对照</td>
               </tr>
               <tr>
-                <td>参考基线包（DFlash2 baseline）</td>
+                <td>参考基线包（独立 DFlash2 基线构建）</td>
                 <td class="num">11.7 ms</td>
-                <td>20/20，p50 11.5 ms，p99 13.2 ms，accept 65.2%（独立基线构建，作参考上限）</td>
-              </tr>
-              <tr>
-                <td>历史探索版：token-row stage（MTP3 C4）</td>
-                <td class="num">59.45 ms</td>
-                <td>40/40，归一化 decode iter 130.86 ms，与关 ReplaySSM（130.89 ms）持平（不同并发与模式，不与上方 C1 混比）</td>
+                <td>20/20，p50 11.5 ms，p99 13.2 ms，accept 65.2%（独立基线构建，仅作外部参照）</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <p>
-          把 compact state handoff 融进 AOT fold 后，相对同二进制关闭 ReplaySSM 拿到近 2× TPOT 收益；不过固定 launch 与 stage 拷贝仍是下一步首要优化点，而非盲目扩大 ring 容量。
-        </p>
+        <div class="callout warning">
+          <strong>压测口径补充说明：</strong>① 上表 <code>7.6 ms</code> vs <code>15.1 ms</code> 证实了同二进制下融合 compact handoff 相对关闭路径的近 2× TPOT 加速，但当时仅在参考基线记录了 <code>accept = 65.2%</code>；正式上线前需补齐同二进制 A/B 两侧配对的 <strong>accept rate 与输出逐 token 等价性校验</strong>，排除因接受率漂移造成的表观提速。② 另有一组早期 <code>MTP3 C4</code> 探索记录（token-row stage，Avg TPOT <code>59.45 ms</code>，归一化 iter <code>130.86 ms</code> vs 关 ReplaySSM <code>130.89 ms</code>），因并发与投机模式均不同，仅用于说明未融合 stage 拷贝无净收益，不与上表 C1 混比。
+        </div>
       </section>
 
       <section id="current">
@@ -160,8 +155,8 @@ pending   : [num_slots]              int32</code></pre>
       </section>
 
       <section id="comparison">
-        <h2>4. 四方源码行为对照</h2>
-        <p>以下结论均基于各项目源码核对（非按参数名猜测）：</p>
+        <h2>4. 四方源码行为对照（2026-10 上旬快照 + 上游演进注记）</h2>
+        <p>以下对照基于 2026-10-03 本地各仓库源码核对（非按参数名猜测）：</p>
         <div class="table-wrap">
           <table>
             <thead>
@@ -207,8 +202,8 @@ pending   : [num_slots]              int32</code></pre>
                 <td>投机解码支持</td>
                 <td>核心目标</td>
                 <td>核心目标</td>
-                <td><code>config/vllm.py</code> 明确禁止与 spec decode 同开</td>
-                <td>MTP 链存在但 ReplaySSM 不在 NPU 执行路径</td>
+                <td><strong>2026-10 快照：</strong>Triton Mamba2 ReplaySSM 拒绝与 spec decode 同开<br><strong>后续上游演进：</strong>已新增 <code>use_kda_recoverssm</code>（KDA）与 FlashInfer Mamba2 投机支持（要求 <code>buffer_len &gt;= 1+K</code>），Triton Mamba2 仍拒绝</td>
+                <td>2026-10 快照时 MTP 链存在，但 ReplaySSM 不在 NPU 执行路径</td>
               </tr>
             </tbody>
           </table>
@@ -282,6 +277,7 @@ pending   : [num_slots]              int32</code></pre>
               <button type="button" class="demo-btn" id="ring-act-verify">1. Verify 写入 4 draft</button>
               <button type="button" class="demo-btn" id="ring-act-acc2">2a. Commit (accept = 2)</button>
               <button type="button" class="demo-btn" id="ring-act-acc0">2b. Commit (全拒 accept = 0)</button>
+              <button type="button" class="demo-btn" id="ring-act-flush" hidden>3. 周期 Flush → h0</button>
               <button type="button" class="demo-btn" id="ring-act-reset">重置</button>
             </div>
             <div class="ring-slots cap-4" id="ring-grid"></div>
@@ -377,7 +373,8 @@ generation [num_slots]                         # int32</code></pre>
       let mode = "a";
       let cap = 4;
       let cells = [];
-      let h0Tokens = 0;
+      let h0Committed = 0;
+      let ringBuffered = 0;
       let writePos = 0;
       let validLen = 0;
       let pendingStart = -1;
@@ -388,21 +385,23 @@ generation [num_slots]                         # int32</code></pre>
       const btnVerify = document.getElementById("ring-act-verify");
       const btnAcc2 = document.getElementById("ring-act-acc2");
       const btnAcc0 = document.getElementById("ring-act-acc0");
+      const btnFlush = document.getElementById("ring-act-flush");
       const btnReset = document.getElementById("ring-act-reset");
       const elGrid = document.getElementById("ring-grid");
       const elMeta = document.getElementById("ring-meta");
       const elCap = document.getElementById("ring-caption");
 
       function resetState() {
-        cap = mode === "a" ? 4 : 8; // visual 8-slot representative for circular ring (represents L=16)
+        cap = mode === "a" ? 4 : 16;
         cells = Array.from({ length: cap }, (_, i) => ({ idx: i, cls: "", txt: `[${i}] 空` }));
-        h0Tokens = 0;
+        h0Committed = 0;
+        ringBuffered = 0;
         writePos = 0;
         validLen = 0;
         pendingStart = -1;
         stepMsg = mode === "a"
-          ? "模式 A（4 行事务窗口）：每轮 verify 从槽 0 写 4 个 draft，commit 后只把接受前缀 fold 进 h0 并清零窗口。"
-          : "模式 B（循环 Ring 示意，展示 8 槽代表 L=16）：已接受 token 暂留 ring 等写满再周期 flush；若把未提交 draft 直接混入，拒绝或回绕时会产生复杂的回退与覆盖边界。";
+          ? "模式 A（4 行事务窗口）：每轮 verify 从槽 0 写 4 个 draft，commit 后只把接受前缀立刻 fold 进 h0 并清零窗口。"
+          : "模式 B（16 行周期 Ring）：已接受 token 暂留 ring 等待周期 flush，期间 h0 尚未推进；连续多轮 verify+accept 或不及时 flush 时，回绕会直接撞上尚未落盘的历史槽位。";
         render();
       }
 
@@ -413,9 +412,11 @@ generation [num_slots]                         # int32</code></pre>
           return;
         }
         pendingStart = writePos;
+        let hitCommitted = false;
         for (let t = 0; t < 4; t++) {
           const pos = (pendingStart + t) % cap;
           const overwriting = mode === "b" && cells[pos].cls === "committed";
+          if (overwriting) hitCommitted = true;
           cells[pos] = {
             idx: pos,
             cls: "pending",
@@ -425,9 +426,9 @@ generation [num_slots]                         # int32</code></pre>
         validLen = 4;
         stepMsg = mode === "a"
           ? "Verify：把 4 个 draft（d0..d3）写入槽 0..3；此时 h0 尚未改变。"
-          : (pendingStart + 4 > cap
-            ? "Verify（环回绕警告）：4 个 draft 跨过环尾，可能撞上尚未 flush 的已接受历史行——这就是 vLLM 禁止 periodic ring 与 MTP 同开的根因！"
-            : `Verify：从 write_pos=${pendingStart} 起写入 4 个待验证 draft（d0..d3）。`);
+          : (hitCommitted
+            ? "Verify（环覆盖冲突！）：未 flush 的已接受历史仍占着槽位，新 draft 回绕直接覆写了它们——若无显式满环前强制 flush 保护，h0 会永久丢失中间 token！"
+            : `Verify：从 write_pos=${pendingStart} 起写入 4 个待验证 draft（d0..d3），此前已接受但未 flush 的 ${ringBuffered} 行仍滞留在 ring 中。`);
         render();
       }
 
@@ -443,12 +444,12 @@ generation [num_slots]                         # int32</code></pre>
               ? { idx: t, cls: "accepted", txt: `[${t}] fold✓` }
               : { idx: t, cls: "rejected", txt: `[${t}] 作废` };
           }
-          h0Tokens += accept;
+          h0Committed += accept;
           writePos = 0;
           validLen = 0;
           pendingStart = -1;
           stepMsg = accept > 0
-            ? `Commit (accept=${accept})：仅 [0, ${accept}) 精确 fold 进 h0（已提交 +${accept}）；拒绝尾部立即作废，下轮从槽 0 干净开始。`
+            ? `Commit (accept=${accept})：仅 [0, ${accept}) 精确 fold 进 h0（h0 已落盘 +${accept}）；拒绝尾部立即作废，下轮从槽 0 干净开始。`
             : "Commit (accept=0 全拒)：不 fold，4 个槽位全部作废，h0 保持原样且零残留污染。";
         } else {
           for (let t = 0; t < 4; t++) {
@@ -459,24 +460,50 @@ generation [num_slots]                         # int32</code></pre>
               cells[pos] = { idx: pos, cls: "rejected", txt: `[${pos}] 回退` };
             }
           }
+          ringBuffered += accept;
           writePos = (pendingStart + accept) % cap;
-          h0Tokens += accept;
           validLen = 0;
           pendingStart = -1;
-          stepMsg = `模式 B Commit (accept=${accept})：write_pos 需回退到 ${writePos}，已接受行仍滞留 ring 等待周期 flush；再连跑两轮就会出现未 flush 历史与新 draft 的覆盖冲突。`;
+          stepMsg = `模式 B Commit (accept=${accept})：h0 仍停在 ${h0Committed} tok 未变，新增 ${accept} 行暂留 ring（累计待 flush=${ringBuffered}），write_pos 回退到 ${writePos}。可继续 Verify 观察满环冲突，或点「3. 周期 Flush」落盘。`;
         }
+        render();
+      }
+
+      function doFlush() {
+        if (mode !== "b") return;
+        if (pendingStart !== -1) {
+          stepMsg = "尚有未 Commit 的 verify draft，必须先 Commit 再 Flush。";
+          render();
+          return;
+        }
+        if (ringBuffered === 0) {
+          stepMsg = "Ring 中当前没有待 flush 的已接受 token。";
+          render();
+          return;
+        }
+        const flushed = ringBuffered;
+        h0Committed += flushed;
+        ringBuffered = 0;
+        writePos = 0;
+        cells = Array.from({ length: cap }, (_, i) => ({ idx: i, cls: "", txt: `[${i}] 空` }));
+        stepMsg = `周期 Flush 完成：将滞留的 ${flushed} 个已接受 token 一次性 fold 进 h0（h0 现为 ${h0Committed} tok），清空 ring 并归零 write_pos。`;
         render();
       }
 
       function render() {
         btnA.className = "demo-btn" + (mode === "a" ? " ok-active" : "");
         btnB.className = "demo-btn" + (mode === "b" ? " danger-active" : "");
+        btnFlush.hidden = mode !== "b";
         elGrid.className = "ring-slots" + (mode === "a" ? " cap-4" : "");
         elGrid.innerHTML = cells.map((c) => `<div class="r-cell ${c.cls}">${c.txt}</div>`).join("");
-        elMeta.innerHTML =
-          `<span>h0 已推进: <strong>${h0Tokens} tok</strong></span>` +
-          `<span>write_pos: <strong>${writePos}</strong></span>` +
-          `<span>pending_len: <strong>${validLen}</strong></span>`;
+        elMeta.innerHTML = mode === "a"
+          ? `<span>h0 已落盘: <strong>${h0Committed} tok</strong></span>` +
+            `<span>write_pos: <strong>${writePos}</strong></span>` +
+            `<span>pending_len: <strong>${validLen}</strong></span>`
+          : `<span>h0 已落盘: <strong>${h0Committed} tok</strong></span>` +
+            `<span>Ring 待 flush: <strong>${ringBuffered} / 16 tok</strong></span>` +
+            `<span>write_pos: <strong>${writePos}</strong></span>` +
+            `<span>pending_len: <strong>${validLen}</strong></span>`;
         elCap.textContent = stepMsg;
       }
 
@@ -485,6 +512,7 @@ generation [num_slots]                         # int32</code></pre>
       btnVerify.addEventListener("click", doVerify);
       btnAcc2.addEventListener("click", () => doCommit(2));
       btnAcc0.addEventListener("click", () => doCommit(0));
+      btnFlush.addEventListener("click", doFlush);
       btnReset.addEventListener("click", resetState);
       resetState();
     })();

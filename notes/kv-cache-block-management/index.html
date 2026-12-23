@@ -73,6 +73,9 @@
     <main>
       <section id="overview">
         <h2>1. 总览</h2>
+        <div class="callout">
+          <strong>架构基线说明（2026-07）：</strong>本文梳理的是 2026-07 基线版本的块管理分层（源码位于 <code>xllm/core/framework/block/</code> 与 <code>xllm/core/framework/prefix_cache/</code>）。该基线下 <code>LinearStatePrefixCache</code> 由 <code>BlockManagerPool</code> 独立持有、<code>CompositeBlockManager</code> 尚未接入前缀缓存；后续混合模型演进中，linear-state 缓存已整合进 <code>CompositeBlockManager</code> 的 LINEAR leaf（详见 <a href="../../reports/qwen35-linear-prefix-cache-pr1839/">PR #1839</a> 与 <a href="../linear-state-prefix-cache-hot-branch/">非 Chunk 热分支缓存</a>）。
+        </div>
         <p>
           <code>BlockManagerPool</code> 是<strong>调度侧的 KV cache 总管</strong>。它自己不是最底层的物理 block 分配器，而是：
         </p>
@@ -116,7 +119,7 @@
    └─────────────┘                 └───────────────────────┘
 
 另有：HierarchyBlockManagerPool 继承 BlockManagerPool，
-      增加 host_block_managers_，做 H2D / D2G transfer。</code></pre>
+      增加 host_block_managers_，做 H2D / D2G（Device → Global/Host KV Store）transfer。</code></pre>
       </section>
 
       <section id="interfaces">
@@ -146,7 +149,7 @@ free(block_id)</code></pre>
 
       <section id="block">
         <h2>3. Block：最底层资源句柄，不是 allocator</h2>
-        <p><code>Block</code> 表示一个物理 KV block 的句柄，里面有 <code>id_</code> / <code>size_</code> / <code>ref_count_</code> / <code>manager_</code> / <code>hash_value_</code>。关键点：它持有一个<strong>非 owning</strong> 的 <code>BlockManager* manager_</code>，最后一个引用消失时调用 <code>manager_-&gt;free(id_)</code>。</p>
+        <p><code>Block</code> 表示一个物理 KV block 的值语义资源句柄，内部通过共享引用计数对象维护 <code>id_</code> / <code>size_</code> / <code>ref_count_</code> / <code>hash_value_</code>（因此把一个 <code>Block</code> 拷贝进 <code>PrefixCache</code> 时并不会复制显存，而是共享同一份计数器使 <code>ref_count</code> 从 1 增至 2）。关键点：它持有一个<strong>非 owning</strong> 的 <code>BlockManager* manager_</code>，最后一个句柄析构导致计数归零时回调 <code>manager_-&gt;free(id_)</code>。</p>
 
         <h3>3.1 deallocate() 和 free() 不是一回事</h3>
         <pre class="ascii"><code>deallocate(blocks)
@@ -330,7 +333,7 @@ Composite: Sequence.kv_state().composite_blocks_  二维 vector&lt;vector&lt;Blo
         <p>继承 <code>BlockManagerImpl</code>，自己分配就是复用父类。真正的 sliding-window 行为（释放超出窗口的旧 SWA blocks）在 <code>CompositeBlockManager::allocate_for_sequence()</code> 里处理。</p>
 
         <h3>9.4 HierarchyBlockManagerPool：device 外再加 host KV cache</h3>
-        <p>继承 <code>BlockManagerPool</code>，新增 <code>host_block_managers_</code> / <code>load_block_transfer_infos_</code>（H2D copy plan）/ <code>offload_block_pair_queues_</code>（D2G copy plan）。allocate 先调基础版再安排 H2D transfer；deallocate 时先把 device blocks cache 到 prefix cache，再根据 host/device 情况安排 offload。</p>
+        <p>继承 <code>BlockManagerPool</code>，新增 <code>host_block_managers_</code> / <code>load_block_transfer_infos_</code>（H2D copy plan）/ <code>offload_block_pair_queues_</code>（<span class="term" data-tip="Device memory (HBM) to Global memory (Host / KVCache Store)，定义于 model_input_params.h"><code>D2G</code></span> copy plan，即 Device HBM 到 Global/Host KV Store）。allocate 先调基础版再安排 H2D transfer；deallocate 时先把 device blocks cache 到 prefix cache，再根据 host/device 情况安排 offload。</p>
 
         <h3>9.5 BlockTable 在这里对应什么</h3>
         <p>这一层没有独立的 <code>BlockTable</code> 类。最接近的是 <code>Sequence::kv_state().blocks_</code>（<code>vector&lt;Block&gt;</code>），表示 logical block index 到 physical block id 的映射。下游 kernel 需要 slot id 时按下式转换：</p>
@@ -345,18 +348,18 @@ Composite: Sequence.kv_state().composite_blocks_  二维 vector&lt;vector&lt;Blo
         <h2>10. 职责总表</h2>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>类</th><th>层级</th><th>作用</th></tr></thead>
+            <thead><tr><th>类</th><th>层级 / 源码位置</th><th>作用</th></tr></thead>
             <tbody>
-              <tr><td><code>Block</code></td><td>最底层句柄</td><td>持有 id / ref_count / manager 指针；最后一个引用消失时回调 <code>manager-&gt;free(id)</code></td></tr>
-              <tr><td><code>BlockManager</code></td><td>allocator 抽象接口</td><td>定义 allocate/deallocate/cache/free 等物理 block 操作</td></tr>
-              <tr><td><code>BlockManagerImpl</code></td><td>普通 allocator</td><td>free list + prefix cache + padding block</td></tr>
-              <tr><td><code>ConcurrentBlockManagerImpl</code></td><td>并发 allocator</td><td><code>BlockManagerImpl</code> 加锁版，用于 disagg / kvcache store</td></tr>
-              <tr><td><code>SingleBlockManager</code></td><td>单 slot allocator</td><td>管 sequence single block 或 linear-state slot，id 0 保留，无 prefix cache</td></tr>
-              <tr><td><code>LinearStatePrefixCache</code></td><td>linear-state cache</td><td>管 GDN recurrent state live slot / checkpoint / LRU</td></tr>
-              <tr><td><code>CompositeBlockManager</code></td><td>复合 allocator</td><td>一个 manager 包多个子 manager，用 <code>composite_blocks_</code></td></tr>
-              <tr><td><code>SlidingWindowBlockManager</code></td><td>composite 子类</td><td>SWA 子 manager，实际分配复用 <code>BlockManagerImpl</code></td></tr>
-              <tr><td><code>BlockManagerPool</code></td><td>scheduler 入口</td><td>实现 <code>KVCacheManager</code>，按 sequence 编排分配 / 共享 / 缓存 / 回收</td></tr>
-              <tr><td><code>HierarchyBlockManagerPool</code></td><td>分层 pool</td><td>继承 <code>BlockManagerPool</code>，增加 host block managers 与 H2D/D2G transfer</td></tr>
+              <tr><td><code>Block</code></td><td>最底层句柄<br><code>framework/block/block.h</code></td><td>持有 id / 共享 ref_count / manager 指针；最后一个引用消失时回调 <code>manager-&gt;free(id)</code></td></tr>
+              <tr><td><code>BlockManager</code></td><td>allocator 抽象接口<br><code>framework/block/block_manager.h</code></td><td>定义 allocate/deallocate/cache/free 等物理 block 操作</td></tr>
+              <tr><td><code>BlockManagerImpl</code></td><td>普通 allocator<br><code>framework/block/block_manager_impl.*</code></td><td>free list + prefix cache + padding block</td></tr>
+              <tr><td><code>ConcurrentBlockManagerImpl</code></td><td>并发 allocator<br><code>framework/block/concurrent_block_manager_impl.*</code></td><td><code>BlockManagerImpl</code> 加锁版，用于 disagg / kvcache store</td></tr>
+              <tr><td><code>SingleBlockManager</code></td><td>单 slot allocator<br><code>framework/block/single_block_manager.*</code></td><td>管 sequence single block 或 linear-state slot，id 0 保留，无 prefix cache</td></tr>
+              <tr><td><code>LinearStatePrefixCache</code></td><td>linear-state cache<br><code>framework/prefix_cache/</code></td><td>管 GDN recurrent state checkpoint / LRU（后续演进并入 Composite LINEAR leaf）</td></tr>
+              <tr><td><code>CompositeBlockManager</code></td><td>复合 allocator<br><code>framework/block/composite_block_manager.*</code></td><td>一个 manager 包多个子 manager，用 <code>composite_blocks_</code></td></tr>
+              <tr><td><code>SlidingWindowBlockManager</code></td><td>composite 子类<br><code>framework/block/</code></td><td>SWA 子 manager，实际分配复用 <code>BlockManagerImpl</code></td></tr>
+              <tr><td><code>BlockManagerPool</code></td><td>scheduler 入口<br><code>framework/block/block_manager_pool.*</code></td><td>实现 <code>KVCacheManager</code>，按 sequence 编排分配 / 共享 / 缓存 / 回收</td></tr>
+              <tr><td><code>HierarchyBlockManagerPool</code></td><td>分层 pool<br><code>framework/block/hierarchy_block_manager_pool.*</code></td><td>继承 <code>BlockManagerPool</code>，增加 host block managers 与 H2D/D2G（Device→Global KV Store）transfer</td></tr>
             </tbody>
           </table>
         </div>
