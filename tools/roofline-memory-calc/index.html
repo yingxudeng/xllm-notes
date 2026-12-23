@@ -442,9 +442,9 @@
             <span class="field-val" id="val-prec">BF16 / BF16</span>
           </div>
           <div class="seg-group" id="seg-wprec" style="margin-bottom:6px;">
-            <button type="button" class="seg-btn active" data-val="2.0">W: BF16</button>
-            <button type="button" class="seg-btn" data-val="1.0">W: W8A8</button>
-            <button type="button" class="seg-btn" data-val="0.55">W: W4</button>
+            <button type="button" class="seg-btn active" data-val="bf16">W: BF16</button>
+            <button type="button" class="seg-btn" data-val="w8a8">W: W8A8</button>
+            <button type="button" class="seg-btn" data-val="w4a16">W: W4A16</button>
           </div>
           <div class="seg-group" id="seg-kvprec">
             <button type="button" class="seg-btn active" data-val="2">KV: BF16 (2B)</button>
@@ -481,6 +481,13 @@
             <button type="button" class="seg-btn" data-val="2">K=2</button>
             <button type="button" class="seg-btn active" data-val="3">K=3</button>
             <button type="button" class="seg-btn" data-val="4">K=4</button>
+          </div>
+          <div id="mtp-alpha-wrap" style="margin-top:10px;">
+            <label class="field-label" for="rng-alpha" style="margin-bottom:3px;font-weight:500;">
+              <span>单步草稿接受率 <code>α</code>（几何衰减）</span>
+              <span class="field-val" id="val-alpha">α = 0.68（均 2.46 tok）</span>
+            </label>
+            <input type="range" id="rng-alpha" class="calc-range" min="30" max="90" step="2" value="68">
           </div>
         </div>
       </section>
@@ -542,19 +549,22 @@
       </p>
       <ul>
         <li>
-          <strong>带宽采用有效实测带宽而非标称峰值：</strong>Ascend 910 A3 按真机单 Die 实测有效 HBM 带宽 <code>1.46 TB/s</code> 计算（见 <a href="../../notes/ascend-910a3-kernel-pitfalls/#baseline">A3 硬件基线</a>）；GPU 预设按标称峰值的 ~85% 作为有效流式带宽。
+          <strong>带宽与算力峰值按精度区分：</strong>Ascend 910 A3 按真机单 Die 实测有效 HBM 带宽 <code>1.46 TB/s</code> 计算（见 <a href="../../notes/ascend-910a3-kernel-pitfalls/#baseline">A3 硬件基线</a>）；GPU 预设按标称峰值的 ~85% 作为有效流式带宽。权重选择 <code>W8A8</code> 时切换为硬件 INT8/FP8 峰值算力（约 <code>2× BF16</code>）；选择 <code>W4A16</code> 时权重反量化回 BF16 计算，算力上限保持 BF16 峰值（权重字节按 <code>0.55 B/param</code> 计入量化 scale 开销）。
         </li>
         <li>
-          <strong>未计入跨卡通信、核发射与非融合中间写回：</strong>理论下界假设单步只读一次权重、一次 KV、读写一次 GDN State，不含 TP AllReduce / HCCS 同步、FFTS+ 发射税与中间张量落盘。真机端到端 Decode 往往在理论地板的 <code>1.25×–1.8×</code> 区间；如果实测超过 <code>2.0×</code>，通常意味着存在非融合大张量搬运、L2 脏驱逐或跨卡同步空泡。
+          <strong>未计入跨卡通信、核发射与非融合中间写回：</strong>理论下界假设单步只读一次激活权重（已扣除仅查表的 <code>embed_tokens</code>）、读一次 KV、读写一次 GDN State，计算量包含 GEMM、Full-Attention 与 GDN 递推 FLOPs，不含 TP AllReduce / HCCS 同步、FFTS+ 发射税与中间张量落盘。真机端到端 Decode 往往在理论地板的 <code>1.25×–1.8×</code> 区间；超过 <code>2.0×</code> 通常意味着存在非融合大张量搬运、L2 脏驱逐或跨卡同步空泡。
         </li>
         <li>
-          <strong>MoE 激活权重按不同 token 的专家并集估算：</strong>对 <code>Qwen3.5-35B-A3B</code> 这类稀疏 MoE，<code>B × Q</code> 个 token 并发时不会只读 <code>3B</code> 权重，而是随着 token 数增加迅速逼近全量专家权重（按独立抽样并集模型 <code>1 - (1 - p)^T</code> 估算），这是大 Batch 下 MoE 显存带宽陡增的核心原因。
+          <strong>MoE 激活权重按显式专家并集公式 <code>1 - (1 - k/E)<sup>T</sup></code> 估算：</strong>例如 <code>Qwen3.5-35B-A3B</code>（<code>E=256</code> 专家每 token 选 <code>k=8</code>，非路由稠密部分 ~<code>1.5B</code>，路由专家池 ~<code>32.5B</code>），<code>T = B × Q</code> 个 token 并发时会在均匀路由假设下触达并集专家（大 Batch 下显存流量迅速逼近全量专家权重；真实长尾偏斜路由时实际读取略小于均匀假设）。
         </li>
         <li>
-          <strong>KV Head 少于 TP 时自动按复制计算：</strong>例如 <code>Qwen3.5-35B-A3B</code> 全注意力层只有 2 个 KV Head，跑 <code>TP4 / TP8</code> 时每张卡仍需存 1 个完整 KV Head，不会凭空除成小数。
+          <strong>MTP 步产出按几何级数 <code>E[acc] = (1 - α<sup>K+1</sup>) / (1 - α)</code> 估算：</strong>体现投机步数增加后的边际收益递减（区别于失真的线性外推）；真机在 <code>K &gt;= 4</code> 时高步长条件接受率 <code>α<sub>k</sub></code> 还会进一步衰减，详见 <a href="../../notes/ascend-910a3-kernel-pitfalls/#rejected">MTP4 证伪实测</a>。
         </li>
         <li>
-          <strong>运行时保留开销按 <code>3.5 GiB</code> 估算：</strong>用于框架激活缓冲、ACL/CUDA Graph 捕获 workspace 与通信 buffer；实际服务中还需为 Prefix Cache 额外预留 LINEAR Checkpoint 槽位（上方面板会自动给出剩余 HBM 最多可容纳的 LINEAR 槽位数）。
+          <strong>L2 有效安全线预留热权重空间：</strong>由于下游层权重 / LMHead 同样需要片上 L2 驻留，这里按 <code>~65% L2</code> 作为有效挤压拐点（如 192 MiB L2 约 <code>125 MiB</code>，对应 Qwen3.5-27B TP4 <code>B &lt;= 3</code> 安全、<code>B &gt;= 4</code> 建议开启 <code>CACHE_MODE_DISABLE</code>），与 <a href="../../notes/ascend-910a3-kernel-pitfalls/#l2">192 MiB L2 踩坑笔记</a>保持同一口径。
+        </li>
+        <li>
+          <strong>KV Head 少于 TP 时自动按复制计算，运行时保留 <code>3.5 GiB</code>：</strong>例如 <code>Qwen3.5-35B-A3B</code> 全注意力层只有 2 个 KV Head，跑 <code>TP4 / TP8</code> 时每卡仍存 1 个完整 KV Head；框架激活、ACL/CUDA Graph 与通信缓冲按 <code>3.5 GiB</code> 估算，其余空间可为 Prefix Cache 分配 LINEAR 槽位。
         </li>
       </ul>
     </section>
@@ -591,33 +601,57 @@
           name: "Qwen3.5-27B",
           tag: "48L GDN + 16L Attn",
           totalB: 27.0,
-          activeB: 27.0,
+          embedLookupB: 1.27, // embed_tokens table lookup (not full-matrix read)
+          activeB: 25.73,
+          isMoe: false,
+          denseNonMoeB: 25.73,
+          routedPoolB: 0,
+          numExperts: 1,
+          topK: 1,
           fullLayers: 16,
           kvHeads: 4,
           qHeads: 24,
           headDim: 256,
+          linearLayers: 48,
+          linearHv: 48,
           linearMiBTotal: 151.0 // 37.75 MiB/Die @ TP4
         },
         "qwen35-35b-a3b": {
           name: "Qwen3.5-35B-A3B",
-          tag: "30L GDN + 10L Attn · MoE",
+          tag: "30L GDN + 10L Attn · MoE 256E/top8",
           totalB: 35.0,
-          activeB: 3.0,
+          embedLookupB: 1.0,
+          activeB: 2.52,
+          isMoe: true,
+          denseNonMoeB: 1.5, // attn + GDN + shared expert + lm_head
+          routedPoolB: 32.5,
+          numExperts: 256,
+          topK: 8,
           fullLayers: 10,
           kvHeads: 2,
           qHeads: 16,
           headDim: 256,
+          linearLayers: 30,
+          linearHv: 32,
           linearMiBTotal: 60.0 // 15.0 MiB/Die @ TP4 -> 240 MiB @ B=16
         },
         "dense-32b": {
           name: "Dense-32B",
           tag: "纯 64L Full-Attn",
           totalB: 32.0,
-          activeB: 32.0,
+          embedLookupB: 0.78,
+          activeB: 31.22,
+          isMoe: false,
+          denseNonMoeB: 31.22,
+          routedPoolB: 0,
+          numExperts: 1,
+          topK: 1,
           fullLayers: 64,
           kvHeads: 8,
           qHeads: 40,
           headDim: 128,
+          linearLayers: 0,
+          linearHv: 0,
           linearMiBTotal: 0.0
         }
       };
@@ -627,34 +661,44 @@
           name: "Ascend 910 A3",
           hbmGiB: 64,
           bwTBps: 1.46,
-          tflops: 376,
+          tflopsBF16: 376,
+          tflopsW8: 752,
           l2MiB: 192,
-          note: "单 Die：64 GiB HBM · 实测有效 1.46 TB/s · 376 TFLOPS BF16 · 192 MiB L2 · 24 AIC + 48 AIV"
+          note: "单 Die：64 GiB HBM · 实测有效 1.46 TB/s · 376 TF BF16 / 752 TOPS INT8 · 192 MiB L2 · 24 AIC + 48 AIV"
         },
         "h100-sxm": {
           name: "H100 SXM5",
           hbmGiB: 80,
           bwTBps: 2.85,
-          tflops: 989,
+          tflopsBF16: 989,
+          tflopsW8: 1979,
           l2MiB: 50,
-          note: "单卡：80 GiB HBM3 · 有效 ~2.85 TB/s（峰值 3.35）· 989 TFLOPS BF16 · 50 MiB L2"
+          note: "单卡：80 GiB HBM3 · 有效 ~2.85 TB/s（峰值 3.35）· 989 TF BF16 / 1979 TF FP8 · 50 MiB L2"
         },
         "h20": {
           name: "H20",
           hbmGiB: 96,
           bwTBps: 3.40,
-          tflops: 148,
+          tflopsBF16: 148,
+          tflopsW8: 296,
           l2MiB: 60,
-          note: "单卡：96 GiB HBM3 · 有效 ~3.40 TB/s（峰值 4.0）· 148 TFLOPS BF16 · 60 MiB L2（极低 Ridge）"
+          note: "单卡：96 GiB HBM3 · 有效 ~3.40 TB/s（峰值 4.0）· 148 TF BF16 / 296 TF FP8 · 60 MiB L2（低 Ridge）"
         },
         "b200": {
           name: "B200",
           hbmGiB: 180,
           bwTBps: 6.80,
-          tflops: 2250,
+          tflopsBF16: 2250,
+          tflopsW8: 4500,
           l2MiB: 126,
-          note: "单卡：180 GiB HBM3e · 有效 ~6.80 TB/s（峰值 8.0）· 2250 TFLOPS BF16 · 126 MiB L2"
+          note: "单卡：180 GiB HBM3e · 有效 ~6.80 TB/s（峰值 8.0）· 2250 TF BF16 / 4500 TF FP8 · 126 MiB L2"
         }
+      };
+
+      const W_PRECS = {
+        bf16: { bytes: 2.0, label: "BF16", useW8Peak: false, unit: "TFLOPS" },
+        w8a8: { bytes: 1.0, label: "W8A8", useW8Peak: true, unit: "TOPS" },
+        w4a16: { bytes: 0.55, label: "W4A16", useW8Peak: false, unit: "TFLOPS" }
       };
 
       const SEQ_STEPS = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
@@ -664,11 +708,12 @@
         modelKey: "qwen35-27b",
         chipKey: "ascend-910a3",
         tp: 4,
-        wBytes: 2.0,
+        wPrec: "bf16",
         kvBytes: 2,
         batch: 14,
         seqIdx: 4,
-        mtpK: 3
+        mtpK: 3,
+        mtpAlpha: 0.68
       };
 
       const $ = (id) => document.getElementById(id);
@@ -677,6 +722,7 @@
       const customBox = $("custom-box");
       const rngBatch = $("rng-batch");
       const rngSeq = $("rng-seq");
+      const rngAlpha = $("rng-alpha");
 
       function readModel() {
         if (state.modelKey !== "custom") return MODELS[state.modelKey];
@@ -687,15 +733,28 @@
         const qHeads = Math.max(kvHeads, parseInt($("c-qh").value, 10) || 24);
         const headDim = Math.max(32, parseInt($("c-hdim").value, 10) || 128);
         const linearMiBTotal = Math.max(0, parseFloat($("c-lstate").value) || 0);
+        const isMoe = activeB < totalB - 0.05;
+        const embedLookupB = Math.min(totalB * 0.05, 1.0);
+        const denseNonMoeB = isMoe ? Math.max(0.2, activeB * 0.5) : Math.max(0.2, totalB - embedLookupB);
+        const routedPoolB = isMoe ? Math.max(0.01, totalB - embedLookupB - denseNonMoeB) : 0;
+        const pCustom = isMoe ? Math.min(1, Math.max(0.005, (activeB - denseNonMoeB) / routedPoolB)) : 1;
         return {
           name: "Custom",
-          tag: `${fullLayers}L Attn` + (linearMiBTotal > 0 ? " + Linear" : ""),
+          tag: `${fullLayers}L Attn` + (linearMiBTotal > 0 ? " + Linear" : "") + (isMoe ? " · MoE" : ""),
           totalB,
-          activeB,
+          embedLookupB,
+          activeB: Math.max(0.2, activeB),
+          isMoe,
+          denseNonMoeB,
+          routedPoolB,
+          numExperts: isMoe ? Math.max(2, Math.round(1 / pCustom)) : 1,
+          topK: 1,
           fullLayers,
           kvHeads,
           qHeads,
           headDim,
+          linearLayers: linearMiBTotal > 0 ? Math.max(1, Math.round(linearMiBTotal / 3.1)) : 0,
+          linearHv: 32,
           linearMiBTotal
         };
       }
@@ -721,7 +780,7 @@
         return Number(n).toFixed(digits);
       }
 
-      function drawRoofline(chip, ai, attainableTflops, ridge) {
+      function drawRoofline(chip, peakCompute, computeUnit, ai, attainableTflops, ridge) {
         const svg = $("roofline-svg");
         const W = 600, H = 250;
         const padL = 56, padR = 24, padT = 22, padB = 38;
@@ -729,7 +788,7 @@
         const plotH = H - padT - padB;
 
         const minX = 1, maxX = 2000;
-        const minY = 1, maxY = Math.max(3000, chip.tflops * 1.45);
+        const minY = 1, maxY = Math.max(3000, peakCompute * 1.45);
         const logMinX = Math.log10(minX), logMaxX = Math.log10(maxX);
         const logMinY = Math.log10(minY), logMaxY = Math.log10(maxY);
 
@@ -737,7 +796,7 @@
         const sy = (y) => padT + plotH - ((Math.log10(Math.max(minY, Math.min(maxY, y))) - logMinY) / (logMaxY - logMinY)) * plotH;
 
         const xTicks = [1, 4, 16, 64, 256, 1024];
-        const yTicks = [1, 10, 100, 1000].filter((v) => v <= maxY);
+        const yTicks = [1, 10, 100, 1000, 4000].filter((v) => v <= maxY);
 
         let parts = [];
 
@@ -758,12 +817,12 @@
         parts.push(`<line x1="${padL}" y1="${padT + plotH}" x2="${padL + plotW}" y2="${padT + plotH}" stroke="var(--line-strong)" stroke-width="1.2"/>`);
 
         // Axis labels
-        parts.push(`<text x="${padL + plotW / 2}" y="${H - 3}" text-anchor="middle" font-family="var(--font-sans)" font-size="11" fill="var(--muted)">算术强度 AI（FLOP / Byte，对数坐标）</text>`);
-        parts.push(`<text x="14" y="${padT + plotH / 2}" text-anchor="middle" transform="rotate(-90 14 ${padT + plotH / 2})" font-family="var(--font-sans)" font-size="11" fill="var(--muted)">TFLOPS</text>`);
+        parts.push(`<text x="${padL + plotW / 2}" y="${H - 3}" text-anchor="middle" font-family="var(--font-sans)" font-size="11" fill="var(--muted)">算术强度 AI（OP / Byte，对数坐标）</text>`);
+        parts.push(`<text x="14" y="${padT + plotH / 2}" text-anchor="middle" transform="rotate(-90 14 ${padT + plotH / 2})" font-family="var(--font-sans)" font-size="11" fill="var(--muted)">${computeUnit}</text>`);
 
-        // Roofline path: from (minX, minX*bw) to (ridge, tflops) to (maxX, tflops)
+        // Roofline path: from (minX, minX*bw) to (ridge, peakCompute) to (maxX, peakCompute)
         const p1x = sx(minX), p1y = sy(minX * chip.bwTBps);
-        const rx = sx(ridge), ry = sy(chip.tflops);
+        const rx = sx(ridge), ry = sy(peakCompute);
         const p3x = sx(maxX), p3y = ry;
 
         // Shaded area under roof
@@ -781,7 +840,7 @@
           `<line x1="${rx.toFixed(1)}" y1="${ry.toFixed(1)}" x2="${rx.toFixed(1)}" y2="${padT + plotH}" stroke="var(--terra)" stroke-width="1.3" stroke-dasharray="4 4"/>`
         );
         parts.push(
-          `<text x="${Math.min(padL + plotW - 6, rx + 5).toFixed(1)}" y="${Math.max(padT + 12, ry - 6).toFixed(1)}" font-family="var(--font-mono)" font-size="10.5" font-weight="600" fill="var(--terra)">Ridge ${ridge.toFixed(0)} F/B (${chip.tflops} TF)</text>`
+          `<text x="${Math.min(padL + plotW - 140, rx + 5).toFixed(1)}" y="${Math.max(padT + 12, ry - 6).toFixed(1)}" font-family="var(--font-mono)" font-size="10.5" font-weight="600" fill="var(--terra)">Ridge ${ridge.toFixed(0)} (${peakCompute} ${computeUnit === "TOPS" ? "TOPS" : "TF"})</text>`
         );
 
         // Bandwidth slope label
@@ -804,7 +863,7 @@
         const labelDx = labelAnchor === "end" ? -10 : 10;
         const labelY = oy < padT + 28 ? oy + 18 : oy - 10;
         parts.push(
-          `<text x="${(ox + labelDx).toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${labelAnchor}" font-family="var(--font-mono)" font-size="11" font-weight="700" fill="var(--ink)">当前: AI=${ai.toFixed(1)} · ${attainableTflops.toFixed(1)} TF</text>`
+          `<text x="${(ox + labelDx).toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${labelAnchor}" font-family="var(--font-mono)" font-size="11" font-weight="700" fill="var(--ink)">当前: AI=${ai.toFixed(1)} · ${attainableTflops.toFixed(1)} ${computeUnit === "TOPS" ? "TOPS" : "TF"}</text>`
         );
 
         svg.innerHTML = parts.join("");
@@ -813,32 +872,39 @@
       function render() {
         const m = readModel();
         const chip = CHIPS[state.chipKey];
+        const wp = W_PRECS[state.wPrec];
         const tp = state.tp;
         const B = state.batch;
         const S = SEQ_STEPS[state.seqIdx];
         const K = state.mtpK;
         const Q = 1 + K;
         const T = B * Q;
+        const alpha = state.mtpAlpha;
 
-        const ridge = chip.tflops / chip.bwTBps;
+        const peakCompute = wp.useW8Peak ? chip.tflopsW8 : chip.tflopsBF16;
+        const ridge = peakCompute / chip.bwTBps;
+
+        // Expected accepted tokens per step via geometric series: (1 - alpha^(K+1)) / (1 - alpha)
+        const expectedAcc = K === 0 ? 1.0 : (1 - Math.pow(alpha, K + 1)) / (1 - alpha);
 
         // Labels
         $("val-model-tag").textContent = m.tag;
-        $("val-ridge").textContent = `Ridge ${ridge.toFixed(0)} F/B`;
+        $("val-ridge").textContent = `Ridge ${ridge.toFixed(0)} OP/B`;
         $("chip-spec-note").textContent = chip.note;
         $("val-tp").textContent = `TP = ${tp}`;
-        const wLabel = state.wBytes === 2.0 ? "BF16" : state.wBytes === 1.0 ? "W8A8" : "W4";
         const kvLabel = state.kvBytes === 2 ? "BF16" : "INT8/FP8";
-        $("val-prec").textContent = `${wLabel} / ${kvLabel}`;
+        $("val-prec").textContent = `${wp.label} / ${kvLabel}`;
         $("val-batch").textContent = `B = ${B}（单步 T = ${T}）`;
         $("val-seq").textContent = `${S.toLocaleString("en-US")} tok`;
         $("val-mtp").textContent = K === 0 ? "关闭 (Q=1)" : `K = ${K} (Q=${Q})`;
+        $("mtp-alpha-wrap").hidden = K === 0;
+        $("val-alpha").textContent = `α = ${alpha.toFixed(2)}（均 ${expectedAcc.toFixed(2)} tok）`;
 
         // 1. HBM Footprint (per Die)
         const GiB = 1024 * 1024 * 1024;
         const MiB = 1024 * 1024;
 
-        const weightBytesTotalDie = (m.totalB * 1e9 * state.wBytes) / tp;
+        const weightBytesTotalDie = (m.totalB * 1e9 * wp.bytes) / tp;
         const weightsGiB = weightBytesTotalDie / GiB;
 
         const kvHeadsDie = m.kvHeads >= tp ? m.kvHeads / tp : 1;
@@ -856,36 +922,32 @@
         const freeHbmGiB = chip.hbmGiB - totalHbmGiB;
         const hbmRatio = totalHbmGiB / chip.hbmGiB;
 
-        // 2. Active Weight Traffic per Decode Step (per Die)
-        let stepActiveParamsB = m.totalB;
-        if (m.activeB < m.totalB - 0.01) {
-          // MoE union across T concurrent tokens
-          const denseB = m.activeB * 0.35;
-          const routedPoolB = Math.max(0.01, m.totalB - denseB);
-          const pPerTok = Math.min(1, Math.max(0, (m.activeB - denseB) / routedPoolB));
-          const touchedRoutedB = routedPoolB * (1 - Math.pow(1 - pPerTok, T));
-          stepActiveParamsB = Math.min(m.totalB, denseB + touchedRoutedB);
+        // 2. Active Weight Traffic per Decode Step (per Die, excluding embed_tokens table lookup)
+        let stepActiveParamsB = m.denseNonMoeB;
+        if (m.isMoe && m.routedPoolB > 0) {
+          const pPerTok = Math.min(1, m.topK / Math.max(1, m.numExperts));
+          const touchedRoutedB = m.routedPoolB * (1 - Math.pow(1 - pPerTok, T));
+          stepActiveParamsB = Math.min(m.totalB - m.embedLookupB, m.denseNonMoeB + touchedRoutedB);
         }
-        const stepWeightReadBytes = (stepActiveParamsB * 1e9 * state.wBytes) / tp;
+        const stepWeightReadBytes = (stepActiveParamsB * 1e9 * wp.bytes) / tp;
         const stepKvReadBytes = kvBytesDie;
         const stepLinearRwBytes = 2 * linearBytesDie; // Read S_t + Write S_{t+Q}
         const totalStepHbmBytes = stepWeightReadBytes + stepKvReadBytes + stepLinearRwBytes;
 
-        // 3. Decode Step FLOPs (per Die)
+        // 3. Decode Step FLOPs (per Die): GEMM + Full-Attention + GDN recurrence
         const gemmFlops = 2 * (m.activeB * 1e9 / tp) * T;
         const qHeadsDie = Math.max(1, m.qHeads / tp);
         const attnFlops = 4 * m.fullLayers * qHeadsDie * m.headDim * S * T;
-        const totalFlops = gemmFlops + attnFlops;
+        const gdnHvDie = m.linearLayers > 0 ? Math.max(1, m.linearHv / tp) : 0;
+        const gdnFlops = 4 * m.linearLayers * gdnHvDie * 128 * 128 * T;
+        const totalFlops = gemmFlops + attnFlops + gdnFlops;
 
         const ai = totalFlops / Math.max(1, totalStepHbmBytes);
         const memFloorMs = (totalStepHbmBytes / (chip.bwTBps * 1e12)) * 1000;
-        const compFloorMs = (totalFlops / (chip.tflops * 1e12)) * 1000;
+        const compFloorMs = (totalFlops / (peakCompute * 1e12)) * 1000;
         const roofFloorMs = Math.max(memFloorMs, compFloorMs);
-        const attainableTflops = Math.min(chip.tflops, ai * chip.bwTBps);
+        const attainableTflops = Math.min(peakCompute, ai * chip.bwTBps);
         const isComputeBound = ai >= ridge;
-
-        // Expected accepted tokens per step (rough heuristic for MTP display only)
-        const expectedAcc = K === 0 ? 1.0 : (1 + K * 0.55);
         const effTpotFloorMs = roofFloorMs / expectedAcc;
 
         // Update KPIs
@@ -906,13 +968,13 @@
         $("kpi-lat-val").textContent = `${fmtNum(roofFloorMs, 2)} ms/step`;
         $("kpi-lat-sub").textContent = K === 0
           ? `纯 HBM ${fmtNum(memFloorMs, 2)} ms · 算力 ${fmtNum(compFloorMs, 2)} ms`
-          : `若均接受 ${fmtNum(expectedAcc, 2)} tok/步 → 约 ${fmtNum(effTpotFloorMs, 2)} ms/tok 地板`;
+          : `几何均产 ${fmtNum(expectedAcc, 2)} tok/步 → 约 ${fmtNum(effTpotFloorMs, 2)} ms/tok 地板`;
 
         const aiCard = $("kpi-ai-card");
         aiCard.className = "kpi-card " + (isComputeBound ? "status-ok" : "status-warn");
-        $("kpi-ai-val").textContent = `${fmtNum(ai, 1)} F/B`;
+        $("kpi-ai-val").textContent = `${fmtNum(ai, 1)} OP/B`;
         $("kpi-ai-sub").textContent = isComputeBound
-          ? `Compute-Bound（超过 Ridge ${fmtNum(ridge, 0)} F/B）`
+          ? `Compute-Bound（超过 Ridge ${fmtNum(ridge, 0)} OP/B）`
           : `Memory-Bound（达 Ridge 的 ${fmtNum((ai / ridge) * 100, 1)}%）`;
 
         // Update HBM Bar
@@ -947,34 +1009,36 @@
           `<span class="legend-item"><span class="legend-dot seg-rt"></span>运行时/激活 ${RUNTIME_OVERHEAD_GIB.toFixed(1)} GiB</span>`
         ].join("");
 
-        // L2 Crossover Banner
+        // L2 Crossover Banner (aligned with pitfalls note: ~65% L2 effective headroom for weights)
         const l2Banner = $("l2-banner");
         if (linearPerSeqDieMiB <= 0) {
           l2Banner.className = "l2-banner";
           l2Banner.innerHTML = `<strong>L2 提示（纯 Full-Attn 模型）：</strong>无流式 recurrent state；当 KV Cache 达 <code>${fmtNum(kvGiB * 1024, 0)} MiB</code>（${fmtNum((kvGiB * 1024) / chip.l2MiB, 1)}× L2）时，长上下文 KV 扫描天然穿透 <code>${chip.l2MiB} MiB</code> L2。`;
         } else {
           const l2Ratio = linearTotalDieMiB / chip.l2MiB;
-          const crossB = Math.floor(chip.l2MiB / linearPerSeqDieMiB);
+          const safeHeadroomMiB = chip.l2MiB * 0.65;
+          const safeMaxB = Math.floor(safeHeadroomMiB / linearPerSeqDieMiB);
+          const hardCrossB = Math.floor(chip.l2MiB / linearPerSeqDieMiB);
           if (l2Ratio > 1.0) {
             l2Banner.className = "l2-banner bad";
             l2Banner.innerHTML =
-              `<strong>L2 脏驱逐警告：</strong>当前 <code>B=${B}</code> 下单卡 Linear State 达 <code>${fmtNum(linearTotalDieMiB, 1)} MiB</code>（<strong>${fmtNum(l2Ratio, 2)}× ${chip.l2MiB} MiB L2</strong>，交叉点约 <code>B ≈ ${crossB}</code>）。流式读写会把常驻 L2 的权重/LMHead 顶出；在 Ascend 910 A3 上建议对大状态开启 <code>CACHE_MODE_DISABLE</code>（禁止用于远程 IPC 指针，否则报 <code>507035</code>）。详见 <a href="../../notes/ascend-910a3-kernel-pitfalls/#l2">L2 脏驱逐笔记</a>。`;
-          } else if (l2Ratio >= 0.7) {
+              `<strong>L2 脏驱逐警告（单项已超限）：</strong>当前 <code>B=${B}</code> 下单卡 Linear State 达 <code>${fmtNum(linearTotalDieMiB, 1)} MiB</code>（<strong>${fmtNum(l2Ratio, 2)}× ${chip.l2MiB} MiB L2</strong>；安全驻留上限约 <code>B &lt;= ${safeMaxB}</code>，绝对满载线 <code>B ≈ ${hardCrossB}</code>）。流式读写会把常驻 L2 的权重/LMHead 洗空；在 Ascend 910 A3 上建议对大状态开启 <code>CACHE_MODE_DISABLE</code>（禁止用于远程 IPC 指针，否则报 <code>507035</code>）。详见 <a href="../../notes/ascend-910a3-kernel-pitfalls/#l2">L2 脏驱逐笔记</a>。`;
+          } else if (linearTotalDieMiB > safeHeadroomMiB) {
             l2Banner.className = "l2-banner warn";
             l2Banner.innerHTML =
-              `<strong>接近 L2 上界：</strong>单卡 Linear State 占 <code>${fmtNum(linearTotalDieMiB, 1)} MiB</code>（<code>${fmtNum(l2Ratio * 100, 0)}%</code> 的 <code>${chip.l2MiB} MiB</code> L2，满载交叉点 <code>B ≈ ${crossB}</code>）。继续加 Batch 或叠加 LMHead 权重时容易发生互相驱逐，需连同下游算子一起冷 HBM 实测。`;
+              `<strong>临界挤压区（已跨权重驻留拐点）：</strong>单卡 Linear State 占 <code>${fmtNum(linearTotalDieMiB, 1)} MiB</code>（<code>${fmtNum(l2Ratio * 100, 0)}%</code> of <code>${chip.l2MiB} MiB</code> L2，安全线 <code>B &lt;= ${safeMaxB}</code>）。叠加后续层热权重与 LMHead 后即开始互相驱逐，建议从 <code>B &gt;= ${safeMaxB + 1}</code> 起测 <code>CACHE_MODE_DISABLE</code>。`;
           } else {
             l2Banner.className = "l2-banner ok";
             l2Banner.innerHTML =
-              `<strong>L2 驻留安全区：</strong>单卡 Linear State 仅 <code>${fmtNum(linearTotalDieMiB, 1)} MiB</code>（<code>${fmtNum(l2Ratio * 100, 0)}%</code> of <code>${chip.l2MiB} MiB</code> L2，交叉点 <code>B ≈ ${crossB}</code>）。此时保留 L2 NORMAL 可吃到状态驻留红利，不应一刀切关闭缓存。`;
+              `<strong>L2 驻留安全区：</strong>单卡 Linear State 仅 <code>${fmtNum(linearTotalDieMiB, 1)} MiB</code>（<code>${fmtNum(l2Ratio * 100, 0)}%</code> of <code>${chip.l2MiB} MiB</code> L2，建议驻留区 <code>B &lt;= ${safeMaxB}</code>）。此时保留 L2 NORMAL 可吃到状态驻留红利，不应一刀切关闭缓存。`;
           }
         }
 
         // Roofline Chart & Breakdown
         $("roof-regime-label").textContent = isComputeBound
-          ? `算力受限 · 峰值 ${chip.tflops} TFLOPS`
-          : `带宽受限 · 有效 ${chip.bwTBps} TB/s`;
-        drawRoofline(chip, ai, attainableTflops, ridge);
+          ? `算力受限 · ${wp.label} 峰值 ${peakCompute} ${wp.unit}`
+          : `带宽受限 · 有效 ${chip.bwTBps} TB/s（${wp.label} 峰值 ${peakCompute} ${wp.unit}）`;
+        drawRoofline(chip, peakCompute, wp.unit, ai, attainableTflops, ridge);
 
         const totalTrafficGB = totalStepHbmBytes / 1e9;
         const wShare = (stepWeightReadBytes / Math.max(1, totalStepHbmBytes)) * 100;
@@ -983,7 +1047,7 @@
 
         $("roof-breakdown").innerHTML = [
           `<div class="bd-row"><span>单步 HBM 总搬运（每卡）</span><strong>${fmtNum(totalTrafficGB, 2)} GB</strong></div>`,
-          `<div class="bd-row"><span>单步总计算量（每卡）</span><strong>${fmtNum(totalFlops / 1e12, 3)} TFLOPs</strong></div>`,
+          `<div class="bd-row"><span>单步总计算量（GEMM+Attn+GDN）</span><strong>${fmtNum(totalFlops / 1e12, 3)} TOPs</strong></div>`,
           `<div class="bd-row"><span>权重读占比（激活约 ${fmtNum(stepActiveParamsB, 1)}B）</span><strong>${fmtNum(stepWeightReadBytes / 1e9, 2)} GB (${fmtNum(wShare, 1)}%)</strong></div>`,
           `<div class="bd-row"><span>KV 读 / Linear 读写占比</span><strong>KV ${fmtNum(kvShare, 1)}% · GDN ${fmtNum(linShare, 1)}%</strong></div>`,
           `<div class="bd-row"><span>纯带宽下界 / 纯算力下界</span><strong>${fmtNum(memFloorMs, 2)} ms / ${fmtNum(compFloorMs, 2)} ms</strong></div>`,
@@ -1008,7 +1072,7 @@
       });
 
       bindSeg("seg-tp", (v) => { state.tp = parseInt(v, 10); });
-      bindSeg("seg-wprec", (v) => { state.wBytes = parseFloat(v); });
+      bindSeg("seg-wprec", (v) => { state.wPrec = v; });
       bindSeg("seg-kvprec", (v) => { state.kvBytes = parseInt(v, 10); });
       bindSeg("seg-mtp", (v) => { state.mtpK = parseInt(v, 10); });
 
@@ -1022,22 +1086,29 @@
         render();
       });
 
+      rngAlpha.addEventListener("input", () => {
+        state.mtpAlpha = parseInt(rngAlpha.value, 10) / 100;
+        render();
+      });
+
       $("btn-reset-calc").addEventListener("click", () => {
         state.modelKey = "qwen35-27b";
         state.chipKey = "ascend-910a3";
         state.tp = 4;
-        state.wBytes = 2.0;
+        state.wPrec = "bf16";
         state.kvBytes = 2;
         state.batch = 14;
         state.seqIdx = 4;
         state.mtpK = 3;
+        state.mtpAlpha = 0.68;
         selModel.value = state.modelKey;
         selChip.value = state.chipKey;
         customBox.hidden = true;
         rngBatch.value = state.batch;
         rngSeq.value = state.seqIdx;
+        rngAlpha.value = 68;
         setSegActive("seg-tp", state.tp);
-        setSegActive("seg-wprec", "2.0");
+        setSegActive("seg-wprec", state.wPrec);
         setSegActive("seg-kvprec", state.kvBytes);
         setSegActive("seg-mtp", state.mtpK);
         render();

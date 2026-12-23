@@ -295,7 +295,7 @@
       <section id="baseline">
         <h2>1. 硬件参数与适用范围</h2>
         <p>
-          下面所有现象都来自 Ascend 910_9382 A3 单卡/多卡真机，配套 CANN <code>9.0.0</code> 与 <code>9.1.0</code>。如果换到下一代芯片或 CANN 大版本，部分错误码和缓存阈值可能会变，但“热 L2 骗局”、“单卡测不出跨卡重叠冲突”、“随机正态单测盖不住强相关溢出”这几类排障规律基本通用。如果线上急查错误码或算单卡显存 / L2 交叉点，可直接开配套的 <a href="../../tools/ascend-910a3-cheatsheet/">A3 / CANN 9 一页排障速查卡</a> 或 <a href="../../tools/roofline-memory-calc/">混合模型显存与 Roofline 估算器</a>。
+          下面所有现象都来自 Ascend 910_9382 A3 单卡/多卡真机，配套 CANN <code>9.0.0</code> 与 <code>9.1.0</code>（文中所引短哈希如 <code>54994d904</code> 为调优实验分支记录）。如果换到下一代芯片或 CANN 大版本，部分错误码和缓存阈值可能会变，但“热 L2 骗局”、“单卡测不出跨卡重叠冲突”、“随机正态单测盖不住强相关溢出”这几类排障规律基本通用。如果线上急查错误码或算单卡显存 / L2 交叉点，可直接开配套的 <a href="../../tools/ascend-910a3-cheatsheet/">A3 / CANN 9 一页排障速查卡</a> 或 <a href="../../tools/roofline-memory-calc/">混合模型显存与 Roofline 估算器</a>。
         </p>
         <div class="table-wrap">
           <table>
@@ -342,7 +342,7 @@
         </p>
         <ol>
           <li><code>aclrtNotify</code> 底层是 <strong>1-bit 二进制闩锁</strong>，不是计数信号量。前一次 <code>aclrtRecordNotify</code> 还没被对端消费，再发一次只会合并成 1 次信号，丢掉一次唤醒。</li>
-          <li><code>aclrtWaitAndResetNotify(notify, stream, timeout_ms)</code> 在 A3 硬件上直接忽略 <code>timeout_ms</code>，丢信号之后就是永久阻塞。</li>
+          <li><code>aclrtWaitAndResetNotify(notify, stream, timeout_ms)</code> 在 CANN <code>9.0.0 / 9.1.0</code> 下的 A3 实机复现中表现为忽略 <code>timeout_ms</code>（GDB 显示 host 侧 <code>acl_thread</code> 空闲、设备侧同步点永不超时返回），丢信号之后即永久阻塞。</li>
         </ol>
         <p>
           最早的写法是在一段 ~8 µs 的归约前后连续复用了同一个 <code>notify[4]</code>（或者不同通信阶段共用 <code>notify[0]</code>）。正常情况下两卡齐头并进看不出问题；一旦某张卡被调度或带宽抖动拖慢超过 ~8 µs，就会出现下面这个吞信号死锁——可以点步进器切换“单槽复用”和“双槽隔离”对比：
@@ -388,7 +388,7 @@
         </div>
 
         <p>
-          类似的时序坑在 4 卡层次化通信（<code>PrefillTp4PeerNorm Hier2</code>，提交 <code>54994d904</code>）里又冒过一次：<span class="term" data-tip="片内双 Die 间直连高速互联，延迟远低于跨芯片 HCCS">SIO</span> 直连的快卡对提前触发了 <code>in-slot read-done (isr)</code>，把 <code>notify[2+slot]</code> 覆写在了较慢的 <span class="term" data-tip="Huawei Cache Coherence System：昇腾跨芯片高速互联总线">HCCS</span> 对端消费之前。把 <code>isr</code> 严格挪到 Stage-2 4-rank barrier（<code>sbl</code>）和 <code>hier2_norm</code> 之后才彻底消掉，且不增加额外 notify 槽位和延迟。
+          类似的时序坑在 4 卡层次化通信（<code>PrefillTp4PeerNorm <span class="term" data-tip="4 卡两级层次化归约：先在片内 SIO 卡对内归约，再跨 HCCS 做 4 卡归约">Hier2</span></code>，实验提交 <code>54994d904</code>）里又冒过一次：<span class="term" data-tip="片内双 Die 间直连高速互联，延迟远低于跨芯片 HCCS">SIO</span> 直连的快卡对提前触发了 <code>in-slot read-done (isr)</code>，把 <code>notify[2+slot]</code> 覆写在了较慢的 <span class="term" data-tip="Huawei Cache Coherence System：昇腾跨芯片高速互联总线">HCCS</span> 对端消费之前。把 <code>isr</code> 严格挪到 Stage-2 4-rank barrier（<code>sbl</code>）和 <code>hier2_norm</code> 之后才彻底消掉，且不增加额外 notify 槽位和延迟。
         </p>
 
         <div class="tabs">
@@ -464,7 +464,7 @@ record_isr(notify[2 + slot]);   // 安全：全部 4 rank 已完成上一轮读�
             <!-- Mode B controls -->
             <div id="l2-panel-35b" hidden>
               <div class="l2-controls-row">
-                <span>30 层 <code>ssm_state</code> = <code>240 MiB</code>（单步流式读写），对比策略：</span>
+                <span><code>B=16, TP4</code> 下 30 层 <code>ssm_state</code> = <code>240 MiB</code>（15 MiB/seq/Die），对比策略：</span>
                 <div class="demo-controls">
                   <button type="button" class="demo-btn danger-active" id="l2-dr2-btn">dr=2（AIC NORMAL + AIV DISABLE）</button>
                   <button type="button" class="demo-btn" id="l2-dr1-btn">dr=1 + LMHead Pin1728（线上基线）</button>
@@ -491,10 +491,10 @@ record_isr(notify[2 + slot]);   // 安全：全部 4 rank 已完成上一轮读�
 
         <h3>案例 B：<code>MegaGDN dr=2</code> 微基准全胜、40 层实机反退</h3>
         <p>
-          在 Qwen3.5-35B-A3B 上试过把 <code>MegaGDN</code> 改成非对称 L2 策略 <code>dr=2</code>（AIC 走 NORMAL、AIV 走 DISABLE）。单卡 30 层独立冷 HBM 微基准跑出来非常漂亮：<code>B=12..24</code> 全档省 <code>60–170 µs</code>。
+          在 Qwen3.5-35B-A3B（<code>TP4</code>，每序列 30 层状态占 <code>15 MiB/Die</code>）上试过把 <code>MegaGDN</code> 改成非对称 L2 读策略 <span class="term" data-tip="GDN 核内读绕过策略枚举：dr=1 为全绕过 L2；dr=2 仅 AIV 绕过而让 AIC 走 L2 NORMAL"><code>dr=2</code></span>（AIC 走 NORMAL、AIV 走 DISABLE）。单卡 30 层独立冷 HBM 微基准跑出来非常漂亮：<code>B=12..24</code> 全档省 <code>60–170 µs</code>。
         </p>
         <p>
-          结果合进 40 层真机服务再采 <code>msprof</code>，发现端到端不快反慢：<code>dr=2</code> 每步让 AIC 把 <code>240 MiB</code> 的 30 层 <code>ssm_state</code> 冲过 <code>192 MiB</code> L2，把原本常驻 L2 里的 <code>lm_head</code> 权重列全顶掉了——导致 <code>Target LMHead</code> 直接暴退 <strong>+86 ~ +142 µs/step</strong>（<code>T=64</code> 从 <code>223 µs</code> 涨到 <code>365 µs</code>），连带 40 层 <code>MegaGDN</code> 自身也慢了 <code>+0.8 ~ +2.8 µs/L</code>。最后老老实实退回 <code>GDN dr=1</code> + <code>LMHead Pin1728</code>。
+          结果合进 40 层真机服务再采 <code>msprof</code>，发现端到端不快反慢：<code>B=16</code> 时 <code>dr=2</code> 每步让 AIC 把 <code>240 MiB</code>（<code>16 × 15 MiB</code>）的 30 层 <code>ssm_state</code> 冲过 <code>192 MiB</code> L2，把原本通过 <span class="term" data-tip="将 LMHead 热点权重列固定驻留在片上 L2 的缓存钉住策略"><code>Pin1728</code></span> 常驻 L2 里的 <code>lm_head</code> 权重列全顶掉了——导致 <code>Target LMHead</code> 直接暴退 <strong>+86 ~ +142 µs/step</strong>（<code>T=64</code> 从 <code>223 µs</code> 涨到 <code>365 µs</code>），连带 40 层 <code>MegaGDN</code> 自身也慢了 <code>+0.8 ~ +2.8 µs/L</code>。最后老老实实退回 <code>GDN dr=1</code> + <code>LMHead Pin1728</code>。
         </p>
 
         <h3>案例 C：远程 IPC 指针禁止设 <code>CACHE_MODE_DISABLE</code>（<code>507035</code>）</h3>
@@ -527,12 +527,12 @@ record_isr(notify[2 + slot]);   // 安全：全部 4 rank 已完成上一轮读�
                 <td><code>MegaMLP-IPC</code>（<code>rows&lt;=32</code>, <code>MIX_AIC_1_2</code>）</td>
                 <td>64L 真实权重 NPUGraph 10/10 全胜（<code>-0.115..-0.448 ms</code>）</td>
                 <td><code>B=1/2/4/8</code> 全线回退 <code>+0.37 / +0.20 / +0.04 / +0.31 ms</code></td>
-                <td><code>MIX_AIC_1_2</code> 独占全部 48 AIV，堵死了原本可重叠的 <code>PeerNorm (AIV) ↔ GateUp (AIC)</code>；且 <code>rows=4</code> 引入 <code>64 × 5.8 µs</code> 的 FFTS+ 发射税</td>
+                <td><code>MIX_AIC_1_2</code> 独占全部 48 AIV，堵死了原本可重叠的 <code>PeerNorm (AIV) ↔ GateUp (AIC)</code>；且 <code>rows=4</code> 引入 <code>64 × 5.8 µs</code> 的 <span class="term" data-tip="昇腾硬件任务编排与 AIC/AIV 跨核同步引擎，小任务发射存在固定开销">FFTS+</span> 发射税</td>
               </tr>
               <tr>
                 <td><code>MegaGDN-v2</code> 中等 Batch（<code>B=8</code>）</td>
                 <td>单算子冷 HBM 正收益</td>
-                <td>比分离 <code>QKVZ(AIC)+V5b+OProj(AIC)</code> 慢 <code>+0.31..+0.56 ms</code></td>
+                <td>比分离 <code>QKVZ(AIC)+<span class="term" data-tip="自研 GDN Decode 混合核（Cube+Delta 架构，与纯 AIV 的 V4 核按 Batch 分流）">V5b</span>+OProj(AIC)</code> 慢 <code>+0.31..+0.56 ms</code></td>
                 <td>同样是阻断了 <code>PeerNorm ↔ QKVZ</code> 重叠；直到 <code>B&gt;=13</code>，<code>L1B</code> 预加载被第 4 个 AIV 波完全掩盖才全面反超（故默认 <code>MIN_BATCH=13</code>）</td>
               </tr>
               <tr>
@@ -563,12 +563,20 @@ record_isr(notify[2 + slot]);   // 安全：全部 4 rank 已完成上一轮读�
           <div class="demo-stage">
             <div class="icache-list">
               <div class="icache-row">
+                <div class="icache-name">0. 融合初期（未控体积）</div>
+                <div class="icache-track">
+                  <div class="icache-limit" title="16.00 KiB"></div>
+                  <div class="icache-fill bad" style="width: 92%;"></div>
+                </div>
+                <div class="icache-meta"><code>&gt; 16.00 KiB</code> 撞破悬崖掉速</div>
+              </div>
+              <div class="icache-row">
                 <div class="icache-name">1. <code>noinline</code> (f1fef7555)</div>
                 <div class="icache-track">
                   <div class="icache-limit" title="16.00 KiB"></div>
-                  <div class="icache-fill bad" style="width: 78%;"></div>
+                  <div class="icache-fill bad" style="width: 76%;"></div>
                 </div>
-                <div class="icache-meta"><code>507028</code> 重复符号 → 全 0</div>
+                <div class="icache-meta">体积达标，但 <code>507028</code> → 全 0</div>
               </div>
               <div class="icache-row">
                 <div class="icache-name">2. 无条件 <code>nounroll</code></div>
@@ -609,7 +617,7 @@ record_isr(notify[2 + slot]);   // 安全：全部 4 rank 已完成上一轮读�
             <strong>修完 <code>507028</code> 却误伤了另一个核：</strong>提交 <code>e4eba1437</code> 把函数改回 <code>__aicore__ inline</code>，并在循环上加了 3 层 <code>#pragma nounroll</code> 和 <code>if (is_first)</code> 分支。<code>507028</code> 消失了，<code>MegaGDN-v2</code> 的 AIV <code>.text</code> 也压到 <code>15.62 KiB &lt;= 16 KiB</code>。但上 8-Die 整机一测，<code>B=12</code> 走 <code>V4 AIV</code>（<code>mtp3_d4_gdn_decode_v2_kernel</code>）时凭空变慢了 <strong>+0.88 ms</strong>（<code>21.20 ms → 22.08 ms</code>）。一查才发现：<code>FastStateMatMul8x128</code> 在 <code>V5/MegaGDN</code> 里是冷回退路径，但在 <code>V4 AIV</code> 里是 100% 热内循环（每步调 48 层 × 144 头 = 6,912 次），而且 <code>V4 AIV</code> 就算全展开也只有 <code>14.09 KiB &lt;= 16 KiB</code>，根本不需要折叠。
           </li>
           <li>
-            <strong>最终解法：</strong>在 <code>720dff028</code> 里把辅助函数模板化成 <code>FastStateMatMul8x128&lt;bool UnrollHot&gt;</code>——<code>V4 AIV</code> 调 <code>&lt;true&gt;</code> 保持全展开零分支（<code>14.09 KiB</code>），<code>V5/MegaGDN</code> 冷回退调 <code>&lt;false&gt;</code> 保持紧凑（<code>15.62 KiB</code>），同时在构建后把所有 <code>pd_verify/*.so</code> 的 <strong>ELF AIV <code>.text &lt;= 16.00 KiB</code> 且重复全局符号为 0</strong> 加进了自动审计。
+            <strong>最终解法：</strong>在 <code>720dff028</code> 里把辅助函数模板化成 <code>FastStateMatMul8x128&lt;bool UnrollHot&gt;</code>——<code>V4 AIV</code>（纯向量 GDN 核）调 <code>&lt;true&gt;</code> 保持全展开零分支（<code>14.09 KiB</code>），<code>V5/MegaGDN</code> 冷回退调 <code>&lt;false&gt;</code> 保持紧凑（<code>15.62 KiB</code>），同时在构建后把所有算子 <code>.so</code> 内嵌 device ELF 的 <strong>AIV <code>.text &lt;= 16.00 KiB</code> 且重复全局符号为 0</strong> 加进了自动审计。
           </li>
         </ol>
 
@@ -682,12 +690,12 @@ __aicore__ inline void FastStateMatMul8x128(...) {
               </tr>
               <tr>
                 <td><code>FIXP</code> 硬件异常</td>
-                <td><code>MMRS(NZ, aiv)</code> 在 <code>K=4352</code> 且 <code>T ∈ [1536, 2560]</code> 区间触发</td>
-                <td>Prefill 动态 <code>SP + MMRS</code> 门控硬排除 <code>[1536, 2560]</code>（<code>[3072, 32768]</code> 4-Die 全扫正常）</td>
+                <td><span class="term" data-tip="MatmulReduceScatter：昇腾矩阵乘与 ReduceScatter 融合通信算子"><code>MMRS(NZ, aiv)</code></span> 在 <code>K=4352</code> 且 <code>T ∈ [1536, 2560]</code> 区间触发</td>
+                <td>Prefill 动态 <span class="term" data-tip="Sequence Parallel（序列并行）与 MatmulReduceScatter 组合路径"><code>SP + MMRS</code></span> 门控硬排除 <code>[1536, 2560]</code>（<code>[3072, 32768]</code> 4-Die 全扫正常）</td>
               </tr>
               <tr>
                 <td><code>EZ1001</code> / <code>507018</code></td>
-                <td>CANN 9.0.0 4-Die 下直接调 <code>aclnnMatmulAllReduce</code> 或 <code>AGMM(aiv)</code></td>
+                <td>CANN 9.0.0 4-Die 下直接调 <code>aclnnMatmulAllReduce</code> 或 <span class="term" data-tip="AllGatherMatmul：昇腾 AllGather 与矩阵乘融合通信算子"><code>AGMM(aiv)</code></span></td>
                 <td>不支持或报错，改用 <code>npu_all_gather_base_mm</code>（权重保 ND）或自研 PeerNorm</td>
               </tr>
               <tr>
@@ -785,7 +793,7 @@ for o in outputs[1:]:
             </thead>
             <tbody>
               <tr data-tags="layout">
-                <td>Decode FIA 改 <code>BNSD</code> 布局</td>
+                <td>Decode <span class="term" data-tip="Fused Infer Attention：昇腾推理融合注意力算子">FIA</span> 改 <code>BNSD</code> 布局</td>
                 <td><span class="pill-tag">布局 / 算子开销</span></td>
                 <td>16 层反慢 <code>+0.396 ms</code>，且 <code>max_abs_diff = 5.19e-2</code></td>
                 <td>速度精度双输，保留 <code>BSND</code></td>
@@ -821,7 +829,7 @@ for o in outputs[1:]:
                 <td>撞上 16 KiB AIV I-Cache 边界 + MTE2 瓶颈</td>
               </tr>
               <tr data-tags="layout">
-                <td>P4 GDN 合并 <code>QKVZ</code> 走 ND <code>AGMM</code> / 合并 <code>ZBA</code></td>
+                <td><span class="term" data-tip="PD 分离架构中的 4 卡 Prefill 实例">P4</span> GDN 合并 <code>QKVZ</code> 走 ND <code>AGMM</code> / 合并 <code>ZBA</code></td>
                 <td><span class="pill-tag">布局 / 算子开销</span></td>
                 <td>合并 AGMM 反慢 <code>+6.62..+8.51 ms/48L</code>；合并 ZBA 反慢 <code>+2.51..+3.92 ms/48L</code></td>
                 <td>前者丢掉了 <code>Z</code> 的 <code>FRACTAL_NZ</code> 布局，后者破坏了 1536 瓦片对齐</td>
@@ -841,7 +849,7 @@ for o in outputs[1:]:
               <tr data-tags="spec">
                 <td>Qwen3.5-35B-A3B 投机解码升 <code>MTP4 (K=4, Q=5)</code></td>
                 <td><span class="pill-tag">投机收益</span></td>
-                <td>500 条真实样本实测步产出仅 <code>+2.97%</code>（<code>2.482 → 2.556</code>），但 D4 单步耗时涨 <code>+5.5%..+6.6%</code></td>
+                <td>500 条真实样本实测步产出仅 <code>+2.97%</code>（<code>2.482 → 2.556</code>），但 <span class="term" data-tip="PD 分离架构中的 4 卡 Decode 实例">D4</span> 单步耗时涨 <code>+5.5%..+6.6%</code></td>
                 <td>TPOT 净退化 <code>+2.5%..+3.6%</code>，该模型当前权重在 <code>MTP3</code> 性价比最高</td>
               </tr>
             </tbody>
@@ -1071,7 +1079,7 @@ for o in outputs[1:]:
           const stateMB = +(l2Batch * 37.75).toFixed(2);
           const ratio = +(stateMB / L2_CAP).toFixed(2);
           valB.textContent = `B = ${l2Batch} (${stateMB} MiB)`;
-          btnBypassOff.className = "demo-btn" + (!l2Bypass ? (stateMB > L2_CAP ? " danger-active" : " ok-active") : "");
+          btnBypassOff.className = "demo-btn" + (!l2Bypass ? (stateMB > 120 ? " danger-active" : " ok-active") : "");
           btnBypassOn.className = "demo-btn" + (l2Bypass ? (stateMB <= 120 ? " danger-active" : " ok-active") : "");
 
           if (l2Bypass) {
@@ -1085,7 +1093,7 @@ for o in outputs[1:]:
               `<div class="l2-stat"><div class="l2-stat-k">整步建议</div><div class="l2-stat-v ${isSmall ? "warn" : "ok"}">${isSmall ? "小批不宜关 L2" : "正确：保护权重驻留"}</div></div>`;
             elL2Caption.textContent = isSmall
               ? `当前 B=${l2Batch} 时 ssm_state 仅 ${stateMB} MiB（远小于 192 MiB），此时一刀切开 CACHE_MODE_DISABLE 反而会白白损失热状态 L2 命中。`
-              : `当前 B=${l2Batch} 时 ssm_state 达 ${stateMB} MiB（${ratio}× L2）。开启 CACHE_MODE_DISABLE 让大状态直走 HBM，避免洗空后续 64 层权重。`;
+              : `当前 B=${l2Batch} 时 ssm_state 达 ${stateMB} MiB（${ratio}× L2）。开启 CACHE_MODE_DISABLE 让大状态直走 HBM，避免与后续 64 层权重争抢片上 L2。`;
           } else {
             if (stateMB <= 120) {
               const statePct = Math.round((stateMB / L2_CAP) * 100);
@@ -1098,7 +1106,19 @@ for o in outputs[1:]:
                 `<div class="l2-stat"><div class="l2-stat-k">48L ssm_state 总量</div><div class="l2-stat-v ok">${stateMB} MiB (${ratio}× L2)</div></div>` +
                 `<div class="l2-stat"><div class="l2-stat-k">L2 权重驱逐</div><div class="l2-stat-v ok">基本无冲刷</div></div>` +
                 `<div class="l2-stat"><div class="l2-stat-k">整步建议</div><div class="l2-stat-v ok">正确：吃 L2 驻留红利</div></div>`;
-              elL2Caption.textContent = `小批 B=${l2Batch}（${stateMB} MiB）可以安稳留在 192 MiB L2 里，不绕过反而更快——这就是为什么必须按容量交叉点门控，而不是写死开关。`;
+              elL2Caption.textContent = `小批 B=${l2Batch}（${stateMB} MiB）叠加约 72 MiB 热权重仍不超过 192 MiB，不绕过反而更快——这就是为什么必须按容量交叉点门控，而不是写死开关。`;
+            } else if (stateMB <= L2_CAP) {
+              const statePct = Math.round((stateMB / L2_CAP) * 100);
+              const evictPct = Math.max(12, 100 - statePct);
+              elMeterSummary.textContent = `临界挤压：状态单占 ${stateMB} MiB（${statePct}% L2），叠加权重超限`;
+              elBarTrack.innerHTML =
+                `<div class="l2-seg evicted" style="width:${evictPct}%">挤压热权重</div>` +
+                `<div class="l2-seg state-spill" style="width:${100 - evictPct}%">ssm_state ${stateMB} MiB</div>`;
+              elStats.innerHTML =
+                `<div class="l2-stat"><div class="l2-stat-k">48L ssm_state 总量</div><div class="l2-stat-v warn">${stateMB} MiB (${statePct}% L2)</div></div>` +
+                `<div class="l2-stat"><div class="l2-stat-k">L2 权重驱逐</div><div class="l2-stat-v warn">叠加 64 层权重后开始驱逐</div></div>` +
+                `<div class="l2-stat"><div class="l2-stat-k">整步建议</div><div class="l2-stat-v warn">建议自 B=4 起开绕过</div></div>`;
+              elL2Caption.textContent = `B=${l2Batch} 时 ssm_state 单项已占 ${stateMB} MiB（达 192 MiB L2 的 ${statePct}%），叠加下游层热权重与读写流量后即跨过有效驻留拐点，建议开启 CACHE_MODE_DISABLE。`;
             } else {
               const spillX = (stateMB / L2_CAP).toFixed(2);
               elMeterSummary.textContent = `严重溢出：${stateMB} MiB > 192 MiB（${spillX}×）`;
@@ -1108,8 +1128,8 @@ for o in outputs[1:]:
               elStats.innerHTML =
                 `<div class="l2-stat"><div class="l2-stat-k">48L ssm_state 总量</div><div class="l2-stat-v bad">${stateMB} MiB (${spillX}× L2)</div></div>` +
                 `<div class="l2-stat"><div class="l2-stat-k">L2 权重驱逐</div><div class="l2-stat-v bad">严重洗空后续层权重</div></div>` +
-                `<div class="l2-stat"><div class="l2-stat-k">整步建议</div><div class="l2-stat-v bad">应开启 CACHE_MODE_DISABLE</div></div>`;
-              elL2Caption.textContent = `B=${l2Batch} 时 48 层状态总量达 ${stateMB} MiB，每步把 192 MiB 片上 L2 冲刷 ${spillX} 遍，下游层原本命中的权重全部被迫回冷 HBM 重读。`;
+                `<div class="l2-stat"><div class="l2-stat-k">整步建议</div><div class="l2-stat-v bad">必须开启 CACHE_MODE_DISABLE</div></div>`;
+              elL2Caption.textContent = `B=${l2Batch} 时 48 层状态总量达 ${stateMB} MiB，单步就把 192 MiB 片上 L2 冲刷 ${spillX} 遍，下游层原本命中的权重全部被迫回冷 HBM 重读。`;
             }
           }
         } else {

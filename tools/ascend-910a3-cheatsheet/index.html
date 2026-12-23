@@ -326,8 +326,9 @@
           <p><strong>触发条件：</strong>给公共辅助函数加 <code>__attribute__((noinline))</code> 试图压 <code>.text</code>，导致 multi-ELF fatbin 导出重复 <code>GLOBAL .vector</code> 符号。</p>
           <p><strong>立刻修复：</strong>改回 <code>__aicore__ inline</code>；按调用点冷热用 <code>template&lt;bool UnrollHot&gt;</code> 分别展开或 <code>#pragma nounroll</code>。</p>
         </div>
-        <pre><code class="language-bash"># 构建后检查 .so 重复全局符号（须为 0）
-nm -D --defined-only libyour_kernel.so | awk '{print $3}' | sort | uniq -d</code></pre>
+        <pre><code class="language-bash"># 注意：AscendC .so 为宿主 ELF，device fatbin 嵌在数据段中；
+# 必须对编译生成的 device ELF（*_mix_aiv.o 或从 .so 提取出的内嵌设备 ELF）审计：
+llvm-nm --defined-only -g kernel_mix_aiv.o | awk '{print $3}' | sort | uniq -d</code></pre>
         <div class="cheat-foot">
           <div class="cheat-tags"><span class="cheat-tag">507028</span><span class="cheat-tag">noinline</span><span class="cheat-tag">fatbin</span></div>
           <a href="../../notes/ascend-910a3-kernel-pitfalls/#icache">详看案例 →</a>
@@ -357,7 +358,7 @@ nm -D --defined-only libyour_kernel.so | awk '{print $3}' | sort | uniq -d</code
           <span class="sev-pill fatal">驱动错误</span>
         </div>
         <div class="cheat-kv">
-          <p><strong>触发条件：</strong>① 单进程流数达到 <code>stream_id &gt;= 124</code>（开启 <code>presence_penalty=0.2</code> 时高频暴露）；② CANN 9.0 4-Die 下直接调用 <code>AGMM(aiv)</code>。</p>
+          <p><strong>触发条件：</strong>① 单进程流数达到 <code>stream_id &gt;= 124</code>（开启 <code>presence_penalty=0.2</code> 时高频暴露）；② CANN 9.0 4-Die 下直接调用 <code>AGMM(aiv)</code>（AllGatherMatmul）。</p>
           <p><strong>立刻修复：</strong>削减冗余流并在 <code>init_model()</code> 阶段预热通信流；<code>presence_penalty=0.2</code> 列为必跑回归；4-Die 下用 <code>npu_all_gather_base_mm</code>（保 ND 权重）或自研 PeerNorm。</p>
         </div>
         <div class="cheat-foot">
@@ -373,8 +374,8 @@ nm -D --defined-only libyour_kernel.so | awk '{print $3}' | sort | uniq -d</code
           <span class="sev-pill fatal">硬件异常</span>
         </div>
         <div class="cheat-kv">
-          <p><strong>触发条件：</strong><code>MMRS(NZ, aiv)</code> 算子在 <code>K = 4352</code> 且 token 长度 <code>T ∈ [1536, 2560]</code> 区间内触发 FIXP 异常。</p>
-          <p><strong>立刻修复：</strong>在 Prefill 动态 <code>SP + MMRS</code> 门控里硬排除 <code>[1536, 2560]</code> 区间（<code>[3072, 32768]</code> 4-Die 全扫正常）。</p>
+          <p><strong>触发条件：</strong><code>MMRS(NZ, aiv)</code>（MatmulReduceScatter）算子在 <code>K = 4352</code> 且 token 长度 <code>T ∈ [1536, 2560]</code> 区间内触发 FIXP 异常。</p>
+          <p><strong>立刻修复：</strong>在 Prefill 动态 <code>SP + MMRS</code>（序列并行）门控里硬排除 <code>[1536, 2560]</code> 区间（<code>[3072, 32768]</code> 4-Die 全扫正常）。</p>
         </div>
         <div class="cheat-foot">
           <div class="cheat-tags"><span class="cheat-tag">FIXP</span><span class="cheat-tag">MMRS</span><span class="cheat-tag">K=4352</span></div>
@@ -405,7 +406,7 @@ nm -D --defined-only libyour_kernel.so | awk '{print $3}' | sort | uniq -d</code
           <span class="sev-pill silent">静默死锁 · 0报错</span>
         </div>
         <div class="cheat-kv">
-          <p><strong>触发条件：</strong>相邻阶段或同一归约前后复用同一个 notify 槽位。快卡连写两次 <code>Record</code> 合并为 1 次信号；且 A3 硬件<strong>忽略 <code>timeout_ms</code></strong>，导致双卡永久挂起、<code>plog</code> 0 报错。</p>
+          <p><strong>触发条件：</strong>相邻阶段或同一归约前后复用同一个 notify 槽位。快卡连写两次 <code>Record</code> 合并为 1 次信号；且 CANN 9.0/9.1 实机中 A3 <strong>忽略 <code>timeout_ms</code></strong>，导致双卡永久挂起、<code>plog</code> 0 报错。</p>
           <p><strong>立刻修复：</strong>每个屏障严格分配独立互斥 <code>READY</code> / <code>DONE</code> 槽位；4-Die 层次化通信里把 <code>isr</code> 放在 4-rank barrier 后。修改后必跑 &gt;= 5,000 轮双/四卡屏障压力测试。</p>
         </div>
         <div class="cheat-foot">
@@ -489,8 +490,8 @@ nm -D --defined-only libyour_kernel.so | awk '{print $3}' | sort | uniq -d</code
           <span class="sev-pill perf">L2 缓存反转</span>
         </div>
         <div class="cheat-kv">
-          <p><strong>触发条件：</strong>流式状态（如 27B 48L GDN @ B=14 的 <code>528 MiB</code>，或 35B 30L 的 <code>240 MiB</code>）走 L2 NORMAL，把后续层权重或常驻 <code>lm_head</code> 洗出 <code>192 MiB</code> L2（实测反伤 LMHead <code>+86..+142 µs/step</code>）。</p>
-          <p><strong>立刻修复：</strong>按 <code>192 MiB</code> 交叉点门控 <code>CACHE_MODE_DISABLE</code>；微基准迭代间必须穿插 <code>85–320 MiB</code> 真实权重冲刷 L2。</p>
+          <p><strong>触发条件：</strong>流式状态（如 27B 48L GDN @ B=14 的 <code>528 MiB</code>，或 35B 30L @ B=16/TP4 的 <code>240 MiB</code>）走 L2 NORMAL，把后续层权重或常驻 <code>lm_head</code> 洗出 <code>192 MiB</code> L2（实测反伤 LMHead <code>+86..+142 µs/step</code>）。</p>
+          <p><strong>立刻修复：</strong>按 <code>192 MiB</code> 容量拐点（留出热权重余量，如 27B TP4 自 <code>B&gt;=4</code>）门控 <code>CACHE_MODE_DISABLE</code>；微基准迭代间必须穿插 <code>85–320 MiB</code> 真实权重冲刷 L2。</p>
         </div>
         <div class="cheat-foot">
           <div class="cheat-tags"><span class="cheat-tag">192 MiB L2</span><span class="cheat-tag">冷 HBM</span><span class="cheat-tag">dr=2</span></div>
@@ -508,8 +509,9 @@ nm -D --defined-only libyour_kernel.so | awk '{print $3}' | sort | uniq -d</code
           <p><strong>触发条件：</strong>模板全展开或协同尾拆分让 AIV <code>.text</code> 超过 <code>16.00 KiB</code>；或者一刀切 <code>#pragma nounroll</code> 误伤热路径（实测曾让 V4 AIV 平白慢 <code>+0.88 ms</code>）。</p>
           <p><strong>立刻修复：</strong>按冷热路径模板化控制展开，构建后强制审计所有 <code>.so</code> 的 AIV <code>.text &lt;= 16.00 KiB</code>。</p>
         </div>
-        <pre><code class="language-bash"># 审计算子 .so 内各段体积（关注 .vector / AIV .text <= 16384 B）
-readelf -S -W libyour_kernel.so | grep -E "text|vector"</code></pre>
+        <pre><code class="language-bash"># 必须检查内嵌的 AIV device ELF（不可直接 readelf 宿主 .so 的 ARM64 .text）：
+llvm-size -A kernel_mix_aiv.o | grep -E "section|\.text"
+# 断言 AIV .text 字节数 <= 16384 B (16.00 KiB)</code></pre>
         <div class="cheat-foot">
           <div class="cheat-tags"><span class="cheat-tag">16 KiB</span><span class="cheat-tag">I-Cache</span><span class="cheat-tag">nounroll</span></div>
           <a href="../../notes/ascend-910a3-kernel-pitfalls/#icache">看体积对照 →</a>
@@ -575,7 +577,7 @@ readelf -S -W libyour_kernel.so | grep -E "text|vector"</code></pre>
         <li>
           <label class="check-item">
             <input type="checkbox" data-cid="c3">
-            <span><strong>ELF AIV <code>.text &lt;= 16.00 KiB</code> &amp; 0 重复符号：</strong>检查产出的 <code>.so</code> 不含重复 <code>GLOBAL .vector</code> 符号（防 <code>507028</code> 全 0）且不触碰 16 KiB I-Cache 悬崖。</span>
+            <span><strong>内嵌 Device ELF AIV <code>.text &lt;= 16.00 KiB</code> &amp; 0 重复符号：</strong>审计 <code>.so</code> 内嵌设备 ELF / <code>*_mix_aiv.o</code> 不含重复 <code>GLOBAL .vector</code> 符号（防 <code>507028</code> 全 0）且不触碰 16 KiB I-Cache 悬崖。</span>
           </label>
         </li>
         <li>
