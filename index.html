@@ -26,19 +26,19 @@
       <div class="eyebrow">Engineering Knowledge Base</div>
       <h1>xLLM Notes</h1>
       <p class="subtitle">
-        围绕 xLLM 推理框架的特性设计报告、PR 评审与底层算子/运行时沉淀。纯静态 HTML，支持离线阅读、交互演示与打印导出 PDF。
+        围绕 xLLM 推理框架的底层算子、运行时、前缀缓存、分布式 PD 调度与工程基建沉淀。纯静态 HTML，支持离线阅读、<code>⌘K</code> 全文检索、交互演示与打印导出 PDF。
       </p>
       <div class="home-controls">
         <input
           type="search"
           id="home-search"
           class="search-input"
-          placeholder="搜索标题、关键词或标签（如 GDN、A3、Prefix Cache）..."
+          placeholder="过滤卡片，或按 ⌘K / Ctrl+K 全文搜错误码与章节..."
           aria-label="过滤文章"
         >
         <div class="filter-bar" style="margin:0;">
-          <button type="button" class="filter-pill active" data-sec-filter="all">全部 (11)</button>
-          <button type="button" class="filter-pill" data-sec-filter="notes">知识沉淀 (6)</button>
+          <button type="button" class="filter-pill active" data-sec-filter="all">全部 (14)</button>
+          <button type="button" class="filter-pill" data-sec-filter="notes">知识沉淀 (9)</button>
           <button type="button" class="filter-pill" data-sec-filter="reports">设计报告 (3)</button>
           <button type="button" class="filter-pill" data-sec-filter="tools">实用工具 (2)</button>
         </div>
@@ -47,7 +47,7 @@
 
     <!-- ============ 专题阅读路径 ============ -->
     <section class="reading-tracks" aria-label="专题阅读路径">
-      <div class="reading-tracks-head">推荐专题阅读路径</div>
+      <div class="reading-tracks-head">推荐专题阅读路径（4 条主线）</div>
       <div class="track-grid">
         <div class="track-item">
           <div class="track-name">① 运行时与 Prefix Cache 演进</div>
@@ -60,15 +60,23 @@
           </div>
         </div>
         <div class="track-item">
-          <div class="track-name">② 昇腾 A3 算子调优与约束解码</div>
+          <div class="track-name">② 昇腾 A3 算子与极限推理</div>
           <div class="track-links">
             <a href="notes/ascend-910a3-kernel-pitfalls/">A3 踩坑与证伪</a><span class="track-sep">→</span>
+            <a href="notes/top-p-certificate-and-peernorm/">Top-64 证书 &amp; PeerNorm</a><span class="track-sep">→</span>
             <a href="notes/mtp3-xgrammar-constrained-decoding/">MTP3 + XGrammar</a><span class="track-sep">→</span>
             <a href="reports/glm53-replayssm-ring-design/">ReplaySSM 对比</a>
           </div>
         </div>
         <div class="track-item">
-          <div class="track-name">③ 随手开着的离线工程工具</div>
+          <div class="track-name">③ 分布式 PD 排障与 CI 基建</div>
+          <div class="track-links">
+            <a href="notes/pd-disagg-serving-pitfalls/">PD 信用分片 / 429 / 租约死锁</a><span class="track-sep">·</span>
+            <a href="notes/cpp-npu-ci-acceleration/">C++/NPU CI 与单测提速</a>
+          </div>
+        </div>
+        <div class="track-item">
+          <div class="track-name">④ 随手开着的离线工程工具</div>
           <div class="track-links">
             <a href="tools/roofline-memory-calc/">显存 &amp; Roofline 估算器</a><span class="track-sep">·</span>
             <a href="tools/ascend-910a3-cheatsheet/">A3 / CANN 9 排障速查卡</a>
@@ -82,6 +90,42 @@
       <h2>知识沉淀 <span class="count">notes/</span></h2>
       <p class="section-note">跨 PR 的原理、硬件踩坑与方法论，会随真机经验持续更新。</p>
       <div class="cards">
+        <a class="card" href="notes/top-p-certificate-and-peernorm/">
+          <div class="card-title">Decode 采样与跨卡通信极限优化：Top-64 证书与无锁 PeerNorm</div>
+          <p class="card-desc">
+            数学 bit-exact Top-64 概率质量证书快路径（top_p 采样 86.7 ms → 0.22–1.78 ms）、无锁核内 PeerNorm（通信占比 29.7% → 0.2%）、6 µs 单核拒绝采样与大页 NZ Slab，附概率证书实验室与耗时瀑布模拟。
+          </p>
+          <div class="card-meta">
+            <span class="badge interactive">交互演示</span>
+            <span class="badge">Top-p</span>
+            <span class="badge">PeerNorm</span>
+            <span class="badge date">2026-12-24</span>
+          </div>
+        </a>
+        <a class="card" href="notes/pd-disagg-serving-pitfalls/">
+          <div class="card-title">PD 分离集群生产排障原理：信用分片、429 流控与租约死锁</div>
+          <p class="card-desc">
+            拆解多空闲 Router 均分 KV Credit 锁死并发、2M 排队 Token 429 与 1 GiB 内存预算校验、以及 etcd_ttl + watchdog 引发的 STALE_INCARNATION 三元死锁，附配额模拟与死锁步进演示。
+          </p>
+          <div class="card-meta">
+            <span class="badge interactive">交互演示</span>
+            <span class="badge">PD Disagg</span>
+            <span class="badge">etcd</span>
+            <span class="badge date">2026-12-24</span>
+          </div>
+        </a>
+        <a class="card" href="notes/cpp-npu-ci-acceleration/">
+          <div class="card-title">大型 C++/NPU 推理框架 CI 与单测加速实战</div>
+          <p class="card-desc">
+            CTest GROUPED 分组（2,886 → 940）、NPU_EXCLUSIVE 替代 RUN_SERIAL、SHARDS+LPT 调度、SHA-256 内容指纹缓存、HBM 预算多 worker pytest 与 PR 防膨胀门禁，附并行调度器甘特图模拟。
+          </p>
+          <div class="card-meta">
+            <span class="badge interactive">交互演示</span>
+            <span class="badge">CMake / CTest</span>
+            <span class="badge">CI Cache</span>
+            <span class="badge date">2026-12-24</span>
+          </div>
+        </a>
         <a class="card" href="notes/mtp3-xgrammar-constrained-decoding/">
           <div class="card-title">MTP3 + XGrammar 零开销约束解码</div>
           <p class="card-desc">
@@ -233,7 +277,7 @@
     </div>
 
     <footer>
-      新增条目：在 <code>notes/</code>、<code>reports/</code> 或 <code>tools/</code> 下建目录放 <code>index.html</code>（引入 <code>../../assets/theme.css</code> 与 <code>../../assets/article.js</code>，规范见 <code>_template/STYLE_GUIDE.md</code>），再在本页对应分区补一张 card 并跑 <code>python3 scripts/gen_feed.py</code> 更新 RSS。需要单独发给别人离线打开时，可运行 <code>python3 scripts/pack_standalone.py &lt;path&gt;</code> 打包成单文件。
+      新增条目：在 <code>notes/</code>、<code>reports/</code> 或 <code>tools/</code> 下建目录放 <code>index.html</code>（规范见 <code>_template/STYLE_GUIDE.md</code>），在首页补卡片后运行 <code>python3 scripts/gen_feed.py &amp;&amp; python3 scripts/gen_search_index.py &amp;&amp; python3 scripts/check_site.py</code> 同步更新 RSS、Sitemap、离线全文索引与全站审计。
     </footer>
   </div>
 

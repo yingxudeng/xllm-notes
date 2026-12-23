@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="解析 LLM Decode 阶段两项高杠杆底层优化：数学精确的 Top-64 概率质量证书快路径（top_p 提速 20×–97×）与无锁核内 PeerNorm（跨卡通信占比 29.7% → 0.2%），附交互式概率分布实验室与开销瀑布模拟器。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Decode 采样与跨卡通信极限优化：Top-64 证书与无锁 PeerNorm · xLLM Notes">
+  <meta property="og:description" content="数学零近似的 Top-64 概率质量证书、无锁核内 PeerNorm、6 µs 单核拒绝采样与 1 GiB 大页 FRACTAL_NZ Slab 原理与实测。">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
+  <title>Decode 采样与跨卡通信极限优化：Top-64 证书与无锁 PeerNorm · xLLM Notes</title>
+  <link rel="stylesheet" href="../../assets/theme.css">
+  <style>
+    .ctrl-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px 16px;
+      margin-bottom: 14px;
+    }
+    .ctrl-item {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 13px;
+    }
+    .ctrl-head {
+      display: flex;
+      justify-content: space-between;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .ctrl-val { font-family: var(--font-mono); color: var(--accent); }
+    .ctrl-item input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+    .svg-box {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--bg);
+      padding: 10px 10px 4px;
+      margin-bottom: 12px;
+    }
+    .svg-box svg { width: 100%; height: auto; display: block; }
+    .stat-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .stat-card {
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+    }
+    .stat-k { font-size: 11.5px; color: var(--muted); }
+    .stat-v { font-family: var(--font-mono); font-size: 15px; font-weight: 700; color: var(--ink); margin-top: 3px; }
+    .stat-v.ok { color: var(--ok); }
+    .stat-v.warn { color: var(--terra); }
+    .stat-v.bad { color: var(--danger); }
+
+    /* Waterfall simulator */
+    .wf-toggles {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .wf-toggle {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 11px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      font-size: 13px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .wf-toggle input { accent-color: var(--ok); width: 15px; height: 15px; cursor: pointer; }
+    .wf-toggle.on { border-color: var(--ok-border); background: var(--ok-soft); }
+    .wf-bar-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .wf-row {
+      display: grid;
+      grid-template-columns: 112px 1fr 78px;
+      gap: 10px;
+      align-items: center;
+      font-size: 12.5px;
+    }
+    .wf-label { font-family: var(--font-mono); color: var(--muted); }
+    .wf-track {
+      height: 24px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line);
+      background: var(--surface-alt);
+      overflow: hidden;
+      display: flex;
+    }
+    .wf-seg {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #fff;
+      white-space: nowrap;
+      overflow: hidden;
+      transition: width 0.2s ease;
+    }
+    .wf-seg.base { background: var(--accent); }
+    .wf-seg.comm { background: var(--danger); }
+    .wf-seg.samp { background: var(--terra); }
+    .wf-seg.misc { background: var(--subtle); }
+    .wf-num { font-family: var(--font-mono); font-weight: 700; text-align: right; color: var(--ink); }
+    @media (max-width: 720px) {
+      .ctrl-grid, .stat-row, .wf-toggles { grid-template-columns: 1fr; }
+      .wf-row { grid-template-columns: 88px 1fr 64px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-inner">
+      <span class="brand"><a href="../../">xLLM Notes</a></span>
+      <span class="crumb">/ notes / top-p-certificate-and-peernorm</span>
+    </div>
+  </div>
+
+  <div class="page">
+    <header>
+      <div class="eyebrow">Notes · Decode Optimization · Ascend 910 A3</div>
+      <h1>Decode 采样与跨卡通信极限优化：Top-64 证书与无锁 PeerNorm</h1>
+      <p class="subtitle">
+        当 GEMM 和 Attention 算子逐渐逼近 HBM Roofline 地板后，Decode 端到端时延里最扎眼的开销往往藏在“非计算”环节：只传 <code>top_p</code> 引发的 248K 全词表排序、TP4 跨卡 HCCL AllReduce、以及 16-op PyTorch 拒绝采样链。本文拆解几项在 Ascend 910 A3 上实测拿到数倍至数十倍提速、且数学零妥协的系统级优化。
+      </p>
+      <div class="meta">
+        <span class="tag accent">Note</span>
+        <span class="tag">Top-p Certificate</span>
+        <span class="tag">PeerNorm</span>
+        <span class="tag">AscendC</span>
+        <span class="tag">2026-12-24</span>
+      </div>
+    </header>
+
+    <nav class="toc" aria-label="目录">
+      <a href="#topp-problem">1. top_p 全词表排序陷阱</a>
+      <a href="#certificate">2. Top-64 概率质量证书</a>
+      <a href="#peernorm">3. 无锁核内 PeerNorm</a>
+      <a href="#last-mile">4. 最后一公里三板斧</a>
+      <a href="#waterfall">5. 端到端开销瀑布对照</a>
+    </nav>
+
+    <main>
+      <section id="topp-problem">
+        <h2>1. 生产流量里的“隐形炸弹”：只传 <code>top_p</code> 不传 <code>top_k</code></h2>
+        <p>
+          离线压测最爱跑 <code>temperature=0</code> 贪心解码，但真实线上 OpenAI API 流量大量只传 <code>top_p=0.8..0.95</code>、<code>temperature=0.6..1.0</code>，而把 <code>top_k</code> 留空（等价 <code>top_k = V</code>）。
+        </p>
+        <p>
+          对大词表模型（如 Qwen3.5 词表 <code>V = 248,320</code>），常规 <code>apply_top_k_top_p</code> 路径看到 <code>top_k</code> 未收紧，只能老老实实对整行 248,320 维 logits 执行全词表 <code>sort + cumsum + scatter_</code>。在 NPU 上，仅这一个采样步骤就能吃掉高达 <strong><code>86.7 ms</code></strong>——比 64 层模型全部前向计算加起来还慢好几倍！
+        </p>
+        <div class="callout warning">
+          <strong>为什么不能粗暴截断成近似 Top-64：</strong>简单硬加默认 <code>top_k=64</code> 会改变高温或平坦分布下的采样数学语义，违背 API 契约。理想方案必须在<strong>100% 数学等价（bit-exact）</strong>的前提下，让 99%+ 的常规 token 走快路径，仅在极少数高熵分布时自动回退全词表。
+        </div>
+      </section>
+
+      <section id="certificate">
+        <h2>2. 数学零近似：Top-64 概率质量证书快路径</h2>
+        <p>
+          <strong>核心直觉非常朴素：</strong>Nucleus Sampling（<code>top_p</code>）要找的是按概率从大到小排列的最小前缀集合，使其累积概率首次达到 <code>p</code>。只要我们能拿到<strong>精确的全局归一化分母</strong> <code>Z</code>，再只挑出前 64 个最大 logit，就能现场开出一张“数学证书”：
+        </p>
+        <ol>
+          <li><strong>单趟流式求全局最大值 <code>m</code> 与归一化分母 <code>Z</code>：</strong><code>Z = Σ<sub>i=1..V</sub> exp((z<sub>i</sub> - m) / T)</code>。这一步只是线性规约，<strong>不需要全词表排序</strong>。</li>
+          <li><strong>局部选出 Top-64 logits 并排序：</strong>得到 <code>z<sub>(1)</sub> &gt;= z<sub>(2)</sub> &gt;= ... &gt;= z<sub>(64)</sub></code>，以及它们在全词表分布下的<strong>精确概率</strong> <code>p<sub>(j)</sub> = exp((z<sub>(j)</sub> - m) / T) / Z</code>。</li>
+          <li><strong>验证质量证书：</strong>计算 Top-64 累积质量 <code>P<sub>64</sub> = Σ<sub>j=1..64</sub> p<sub>(j)</sub></code>。</li>
+        </ol>
+        <div class="callout">
+          <strong>证书定理：</strong>因为剩余 <code>V - 64</code> 个 token 的 logit 全部 <code>&lt;= z<sub>(64)</sub></code>，所以前 64 个精确概率与全词表完整排序后的前 64 项<strong>逐项完全一致</strong>。因此只要 <strong><code>P<sub>64</sub> &gt;= top_p</code></strong>，最小核集合 <code>S<sub>p</sub></code> 必然是 Top-64 的子集——直接在 64 维内做截断归一化采样，与 248K 全词表排序采样<strong>数学 100% 等价</strong>；仅当 <code>P<sub>64</sub> &lt; top_p</code>（极少数平坦高熵步）才回退全词表排序！
+        </div>
+        <p>
+          在 Ascend 910 A3 实测中，这套快路径将采样耗时从 <code>86.7 ms</code> 压降至 <strong><code>0.22–1.78 ms</code>（<code>20×–97×</code> 提速）</strong>。拖动下方滑块体验温度、<code>top_p</code> 与分布形态如何影响证书命中：
+        </p>
+
+        <!-- Interactive Demo 1: Top-64 Probability Mass Certificate Lab -->
+        <div class="demo-box" id="cert-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互实验室：Top-64 概率质量证书判定 <span class="demo-badge">Exact Certificate</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn active" data-dist="sharp">代码 / 问答（尖峰）</button>
+              <button type="button" class="demo-btn" data-dist="chat">常规对话（中峰）</button>
+              <button type="button" class="demo-btn" data-dist="flat">高熵平坦（触发回退）</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="ctrl-grid">
+              <label class="ctrl-item">
+                <span class="ctrl-head"><span>采样阈值 <code>top_p</code></span><span class="ctrl-val" id="cert-p-val">0.90</span></span>
+                <input type="range" id="cert-p-rng" min="50" max="99" step="1" value="90">
+              </label>
+              <label class="ctrl-item">
+                <span class="ctrl-head"><span>温度 <code>Temperature</code></span><span class="ctrl-val" id="cert-t-val">0.70</span></span>
+                <input type="range" id="cert-t-rng" min="15" max="180" step="5" value="70">
+              </label>
+            </div>
+            <div class="svg-box">
+              <svg id="cert-svg" viewBox="0 0 640 200" role="img" aria-label="Top-64 累积概率质量曲线与 top_p 阈值对比"></svg>
+            </div>
+            <div class="stat-row" id="cert-stats"></div>
+          </div>
+          <div class="demo-caption" id="cert-caption"></div>
+        </div>
+
+        <pre><code class="language-python"># Top-64 概率质量证书快路径（核心 10 行逻辑）
+scaled = logits / temperature
+row_max = scaled.max(dim=-1, keepdim=True).values
+exp_all = torch.exp(scaled - row_max)
+Z = exp_all.sum(dim=-1, keepdim=True)                # 精确全词表分母（无排序）
+
+top64_vals, top64_idx = torch.topk(scaled, k=64, dim=-1, sorted=True)
+top64_probs = torch.exp(top64_vals - row_max) / Z    # 与全词表排序前 64 项逐位等价
+covered_mass = top64_probs.sum(dim=-1)               # P_64 证书质量
+
+fast_mask = covered_mass >= top_p                    # True -> 64 维内精确采样 (0.22-1.78 ms)
+# 仅对 ~fast_mask 的极少数行回退 full-vocab sort + scatter</code></pre>
+      </section>
+
+      <section id="peernorm">
+        <h2>3. 无锁核内 <code>Tp4PeerNorm</code>：通信占比 <code>29.7% → ~0.2%</code></h2>
+        <p>
+          Decode 阶段每层有两个同步点（Attention 后 + MLP 后），64 层模型单步就要执行 <strong>128 次跨卡 AllReduce</strong>，每次张量又极小（例如 <code>[B, hidden]</code> 只有几百 KiB）。走标准 HCCL 集合通信时，大量时间都烧在了驱动发射、跨卡同步等待以及 AllReduce → 写回 HBM → 下一个算子读回 HBM 做 Residual Add + RMSNorm 的反复搬运上，通信占比一度高达 <strong><code>29.7%</code></strong>。
+        </p>
+        <p>
+          自研无锁核内 <strong><code>Tp4PeerNorm</code></strong> 直接把这三件事融成一颗 AscendC 持久化核：
+        </p>
+        <ol>
+          <li><strong>4-AIV 并行直读 <span class="term" data-tip="Huawei Cache Coherence System：昇腾跨芯片高速互联总线，支持跨卡 IPC 地址映射">HCCS</span> 共享内存：</strong>每张卡把本地部分和写入预映射的跨卡 IPC 缓冲，4 核并行拉取对端数据在 UB 内归约，<strong>零 HCCL 调用</strong>。</li>
+          <li><strong>交替热槽 <code>0 / 1</code> + 互斥命名 <code>aclrtNotify</code>：</strong>相邻两层交替使用槽 0 与槽 1，并为每个屏障分配严格独立的 <code>READY / DONE</code> 槽位（规避 A3 1-bit 闩锁吞信号死锁，详见 <a href="../ascend-910a3-kernel-pitfalls/#notify">aclrtNotify 死锁复盘</a>）。</li>
+          <li><strong>寄存器/UB 内直接融合 Residual + RMSNorm：</strong>归约完的数据不回写 HBM，直接在片上 UB 完成残差相加、FP32 平方均值归约与权重缩放，把下一层输入直接吐给 Cube 投影核。</li>
+        </ol>
+        <p>
+          实测 64 层 128 个同步点在 ACL Graph 中全部零拷贝捕获（<code>zero_copy = 128/128</code>），将 TP4 Decode 的通信占比从 <code>29.7%</code> 压缩到 <strong><code>~0.2%</code></strong>。
+        </p>
+      </section>
+
+      <section id="last-mile">
+        <h2>4. “最后一公里”的三把手术刀</h2>
+        <p>
+          除了上面两项大头，把 Decode 推到 Roofline 70–81% 区间时，另外三类“单看只有几十微秒、合起来决定胜负”的开销也必须清干净：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>优化项</th><th>原实现瓶颈</th><th>底层解法</th><th>实测收益</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>单核贪心拒绝采样</strong><br><code>mtp3_d4_greedy_reject_kernel</code></td>
+                <td>16 个碎 PyTorch 算子串起 MTP3 拒绝逻辑，算子发射税占主导</td>
+                <td>单颗 AscendC 核在片上一次比完 draft vs target argmax 并产出 accepted 掩码与长度</td>
+                <td><strong><code>182 µs → ~6 µs</code></strong>（30× 提速）</td>
+              </tr>
+              <tr>
+                <td><strong><code>FRACTAL_NZ</code> + 1 GiB 大页连续 Slab</strong></td>
+                <td>普通 ND 权重在 Decode 小 M 矩阵乘下搬运效率低，且零散分配增加 TLB miss</td>
+                <td>将 Decode 热点投影与 <code>lm_head</code> 预转为昇腾原生 <code>FRACTAL_NZ</code> 格式并放入连续 1 GiB 大页 Slab</td>
+                <td>单 Die 热点投影实测 <strong><code>2.76–3.5×</code></strong></td>
+              </tr>
+              <tr>
+                <td><strong>异步合批 D2D</strong><br><code>npu_batch_copy_d2d</code></td>
+                <td>每步对 1D / 2D / GDN 状态执行多次 <code>StreamSynchronize + MemCopySync</code></td>
+                <td>合批成单次异步设备拷贝，并正确调用 <code>NPUCachingAllocator::recordStream</code> 防内存提前复用</td>
+                <td>消灭每步主机侧同步空泡，稳态重叠率显著抬升</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="waterfall">
+        <h2>5. 端到端开销瀑布对照（勾选任意优化组合）</h2>
+        <p>
+          下面用一个基于 27B TP4 + MTP3 典型 <code>top_p</code> 场景的示意瀑布图，直观对比各项优化叠加后的耗时结构变化（注意：关闭 Top-64 证书时，全词表排序会直接把比例尺撑爆）：
+        </p>
+
+        <!-- Interactive Demo 2: Decode Overhead Waterfall -->
+        <div class="demo-box" id="wf-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互模拟：Decode 辅助开销消融瀑布 <span class="demo-badge">Ablation</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn" id="wf-all-off">全部关闭（传统基线）</button>
+              <button type="button" class="demo-btn ok-active" id="wf-all-on">全部开启（极限路径）</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="wf-toggles">
+              <label class="wf-toggle on"><input type="checkbox" id="wf-peer" checked><span><strong>无锁 PeerNorm</strong>（通信 5.2 ms → 0.04 ms）</span></label>
+              <label class="wf-toggle on"><input type="checkbox" id="wf-topp" checked><span><strong>Top-64 证书</strong>（top_p 采样 86.7 ms → 0.8 ms）</span></label>
+              <label class="wf-toggle on"><input type="checkbox" id="wf-rej" checked><span><strong>6 µs 单核拒绝</strong>（182 µs → 6 µs）</span></label>
+              <label class="wf-toggle on"><input type="checkbox" id="wf-d2d" checked><span><strong>异步合批 D2D</strong>（消除 0.9 ms 同步拷贝）</span></label>
+            </div>
+            <div class="wf-bar-wrap" id="wf-bars"></div>
+            <div class="stat-row" id="wf-stats"></div>
+          </div>
+          <div class="demo-caption" id="wf-caption"></div>
+        </div>
+      </section>
+
+      <div class="series-nav">
+        <div class="series-nav-title">延伸阅读 · 昇腾 A3 极致优化系列</div>
+        <div class="series-grid">
+          <a class="series-link" href="../ascend-910a3-kernel-pitfalls/">
+            <span class="series-role">硬件避坑</span>
+            <span class="series-name">Ascend 910 A3 算子调优踩坑与证伪笔记</span>
+            <span class="series-hint">aclrtNotify 1-bit 死锁、192 MiB L2 与 16 KiB I-Cache</span>
+          </a>
+          <a class="series-link" href="../mtp3-xgrammar-constrained-decoding/">
+            <span class="series-role">约束解码</span>
+            <span class="series-name">MTP3 + XGrammar 零开销约束解码</span>
+            <span class="series-hint">核内分片 Bitmask Select 与 100% 异步构图掩盖</span>
+          </a>
+          <a class="series-link" href="../../tools/roofline-memory-calc/">
+            <span class="series-role">离线工具</span>
+            <span class="series-name">LLM 混合模型显存与 Roofline 估算器</span>
+            <span class="series-hint">测算单步 HBM 物理地板与可回收差值</span>
+          </a>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script defer src="../../assets/article.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      /* ========== Demo 1: Top-64 Probability Mass Certificate Lab ========== */
+      // Synthetic realistic Zipf/power-law logit decay over V = 248,320 tokens
+      const V_TOTAL = 248320;
+      const DISTS = {
+        sharp: { name: "代码 / 事实问答", decay: 1.55, tailOffset: 11.5 },
+        chat:  { name: "常规对话",       decay: 1.05, tailOffset: 9.2 },
+        flat:  { name: "高熵平坦 / 创意", decay: 0.62, tailOffset: 6.1 }
+      };
+
+      let curDist = "sharp";
+      const rngP = document.getElementById("cert-p-rng");
+      const rngT = document.getElementById("cert-t-rng");
+      const valP = document.getElementById("cert-p-val");
+      const valT = document.getElementById("cert-t-val");
+      const svgEl = document.getElementById("cert-svg");
+      const statsEl = document.getElementById("cert-stats");
+      const capEl = document.getElementById("cert-caption");
+      const distBtns = Array.from(document.querySelectorAll("[data-dist]"));
+
+      function computeDist(distKey, temp, topP) {
+        const cfg = DISTS[distKey];
+        // Generate sorted logits for ranks 1..64 plus analytic tail integral approximation for 65..V
+        const topLogits = [];
+        for (let r = 1; r <= 64; r++) {
+          topLogits.push(14.0 - cfg.decay * Math.pow(r - 1, 0.52) * 1.45);
+        }
+        const m = topLogits[0];
+        const topWeights = topLogits.map((z) => Math.exp((z - m) / temp));
+        const sumTop64 = topWeights.reduce((a, b) => a + b, 0);
+
+        // Tail mass for remaining (V - 64) tokens whose logits decay slowly from rank 64 down to floor
+        const z64 = topLogits[63];
+        const tailCount = V_TOTAL - 64;
+        // Split tail into 24 log-spaced buckets for smooth, exact-feeling non-degenerate tail integral
+        let sumTail = 0;
+        const zFloor = m - cfg.tailOffset - 4.0;
+        let prev = 64;
+        for (let b = 1; b <= 24; b++) {
+          const next = Math.round(64 + tailCount * Math.pow(b / 24, 3));
+          const cnt = Math.max(0, next - prev);
+          const frac = b / 24;
+          const zMid = z64 * (1 - frac) + zFloor * frac;
+          sumTail += cnt * Math.exp((zMid - m) / temp);
+          prev = next;
+        }
+
+        const Z = sumTop64 + sumTail;
+        const probs = topWeights.map((w) => w / Z);
+        const cum = [];
+        let acc = 0;
+        let nucleusR = -1;
+        for (let i = 0; i < 64; i++) {
+          acc += probs[i];
+          cum.push(acc);
+          if (nucleusR === -1 && acc >= topP) nucleusR = i + 1;
+        }
+        const p64 = acc;
+        return { probs, cum, p64, nucleusR, fastHit: p64 >= topP };
+      }
+
+      function renderCert() {
+        const topP = parseInt(rngP.value, 10) / 100;
+        const temp = parseInt(rngT.value, 10) / 100;
+        valP.textContent = topP.toFixed(2);
+        valT.textContent = temp.toFixed(2);
+        distBtns.forEach((b) => b.className = "demo-btn" + (b.dataset.dist === curDist ? " active" : ""));
+
+        const res = computeDist(curDist, temp, topP);
+
+        // Draw SVG: bars = per-rank prob (scaled), curve = cumulative mass 0..100%, dashed line = top_p
+        const W = 640, H = 200;
+        const padL = 44, padR = 18, padT = 18, padB = 30;
+        const pw = W - padL - padR, ph = H - padT - padB;
+        const sx = (i) => padL + ((i + 0.5) / 64) * pw;
+        const sy = (v) => padT + ph - Math.max(0, Math.min(1, v)) * ph;
+
+        const parts = [];
+        [0, 0.25, 0.5, 0.75, 1.0].forEach((v) => {
+          const y = sy(v);
+          parts.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + pw}" y2="${y.toFixed(1)}" stroke="var(--line)" stroke-width="1"/>`);
+          parts.push(`<text x="${padL - 6}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">${Math.round(v * 100)}%</text>`);
+        });
+        [1, 16, 32, 48, 64].forEach((r) => {
+          const x = sx(r - 1);
+          parts.push(`<text x="${x.toFixed(1)}" y="${H - 10}" text-anchor="middle" font-family="var(--font-mono)" font-size="10" fill="var(--muted)">#${r}</text>`);
+        });
+
+        // Nucleus shaded bars (relative bar height normalized to max prob for visibility)
+        const maxP = Math.max(0.01, res.probs[0]);
+        const barW = Math.max(2, (pw / 64) - 2);
+        for (let i = 0; i < 64; i++) {
+          const inNucleus = res.fastHit ? (i + 1 <= res.nucleusR) : true;
+          const bh = (res.probs[i] / maxP) * (ph * 0.55);
+          const x = sx(i) - barW / 2;
+          const y = padT + ph - bh;
+          const fill = inNucleus ? (res.fastHit ? "var(--ok-border)" : "var(--terra-border)") : "var(--line)";
+          parts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="1" fill="${fill}"/>`);
+        }
+
+        // Cumulative curve
+        const pts = res.cum.map((c, i) => `${sx(i).toFixed(1)},${sy(c).toFixed(1)}`).join(" ");
+        parts.push(`<polyline points="${pts}" fill="none" stroke="${res.fastHit ? "var(--ok)" : "var(--danger)"}" stroke-width="2.4" stroke-linejoin="round"/>`);
+
+        // top_p horizontal threshold
+        const yp = sy(topP);
+        parts.push(`<line x1="${padL}" y1="${yp.toFixed(1)}" x2="${padL + pw}" y2="${yp.toFixed(1)}" stroke="var(--terra)" stroke-width="1.5" stroke-dasharray="5 4"/>`);
+        parts.push(`<text x="${padL + 6}" y="${Math.max(padT + 11, yp - 5).toFixed(1)}" font-family="var(--font-mono)" font-size="10.5" font-weight="600" fill="var(--terra)">top_p = ${(topP * 100).toFixed(0)}%</text>`);
+
+        // Mark endpoint P_64
+        const xEnd = sx(63), yEnd = sy(res.p64);
+        parts.push(`<circle cx="${xEnd.toFixed(1)}" cy="${yEnd.toFixed(1)}" r="4.5" fill="${res.fastHit ? "var(--ok)" : "var(--danger)"}" stroke="var(--surface)" stroke-width="1.5"/>`);
+        parts.push(`<text x="${(xEnd - 8).toFixed(1)}" y="${Math.min(padT + ph - 6, Math.max(padT + 14, yEnd - 8)).toFixed(1)}" text-anchor="end" font-family="var(--font-mono)" font-size="11" font-weight="700" fill="${res.fastHit ? "var(--ok)" : "var(--danger)"}">P_64 = ${(res.p64 * 100).toFixed(1)}%</text>`);
+
+        svgEl.innerHTML = parts.join("");
+
+        statsEl.innerHTML =
+          `<div class="stat-card"><div class="stat-k">Top-64 精确覆盖质量 P_64</div><div class="stat-v ${res.fastHit ? "ok" : "bad"}">${(res.p64 * 100).toFixed(2)}% ${res.fastHit ? "≥" : "<"} ${(topP * 100).toFixed(0)}%</div></div>` +
+          `<div class="stat-card"><div class="stat-k">执行路径判定</div><div class="stat-v ${res.fastHit ? "ok" : "warn"}">${res.fastHit ? "快路径命中 (0.22–1.78 ms)" : "触发全词表回退 (86.7 ms)"}</div></div>` +
+          `<div class="stat-card"><div class="stat-k">核集合规模 |S_p|</div><div class="stat-v">${res.fastHit ? `仅需前 ${res.nucleusR} 个 token` : "> 64（回退 248K 排序）"}</div></div>`;
+
+        capEl.textContent = res.fastHit
+          ? `证书成立（${DISTS[curDist].name}，T=${temp.toFixed(2)}）：Top-64 已覆盖 ${(res.p64 * 100).toFixed(1)}% 概率质量（>= top_p），最小核集合完全落在前 ${res.nucleusR} 维内，数学 bit-exact 跳过 248,320 全词表排序！`
+          : `证书未覆盖（P_64 = ${(res.p64 * 100).toFixed(1)}% < ${(topP * 100).toFixed(0)}%）：说明当前高温平坦分布尾部概率较重，算法自动安全回退全词表排序，绝不牺牲采样数学精确性。`;
+      }
+
+      distBtns.forEach((b) => b.addEventListener("click", () => { curDist = b.dataset.dist; renderCert(); }));
+      rngP.addEventListener("input", renderCert);
+      rngT.addEventListener("input", renderCert);
+      renderCert();
+
+      /* ========== Demo 2: Decode Overhead Waterfall ========== */
+      const cbPeer = document.getElementById("wf-peer");
+      const cbTopp = document.getElementById("wf-topp");
+      const cbRej  = document.getElementById("wf-rej");
+      const cbD2d  = document.getElementById("wf-d2d");
+      const elBars = document.getElementById("wf-bars");
+      const elWfStats = document.getElementById("wf-stats");
+      const elWfCap = document.getElementById("wf-caption");
+
+      function renderWf() {
+        [cbPeer, cbTopp, cbRej, cbD2d].forEach((cb) => cb.closest(".wf-toggle").classList.toggle("on", cb.checked));
+
+        const computeMs = 12.2;
+        const commMs = cbPeer.checked ? 0.04 : 5.20;
+        const sampMs = cbTopp.checked ? 0.80 : 86.70;
+        const miscMs = (cbRej.checked ? 0.006 : 0.182) + (cbD2d.checked ? 0.05 : 0.90);
+        const curTotal = computeMs + commMs + sampMs + miscMs;
+        const baseTotal = computeMs + 5.20 + 86.70 + 0.182 + 0.90;
+        const scaleMax = cbTopp.checked ? 22.0 : baseTotal;
+
+        const rowHtml = (label, vals, total) => {
+          const w = (x) => `${Math.max(0, (x / scaleMax) * 100).toFixed(2)}%`;
+          return (
+            `<div class="wf-row">` +
+            `<div class="wf-label">${label}</div>` +
+            `<div class="wf-track">` +
+            `<div class="wf-seg base" style="width:${w(vals.comp)}" title="模型计算 ${vals.comp.toFixed(2)} ms">${vals.comp / scaleMax > 0.12 ? "模型计算" : ""}</div>` +
+            `<div class="wf-seg comm" style="width:${w(vals.comm)}" title="TP4 通信 ${vals.comm.toFixed(2)} ms">${vals.comm / scaleMax > 0.08 ? "通信" : ""}</div>` +
+            `<div class="wf-seg samp" style="width:${w(vals.samp)}" title="top_p 采样 ${vals.samp.toFixed(2)} ms">${vals.samp / scaleMax > 0.09 ? "采样" : ""}</div>` +
+            `<div class="wf-seg misc" style="width:${w(vals.misc)}" title="拒绝+D2D ${vals.misc.toFixed(2)} ms"></div>` +
+            `</div>` +
+            `<div class="wf-num">${total.toFixed(2)} ms</div>` +
+            `</div>`
+          );
+        };
+
+        elBars.innerHTML =
+          rowHtml("当前配置", { comp: computeMs, comm: commMs, samp: sampMs, misc: miscMs }, curTotal) +
+          rowHtml("无优化基线", { comp: computeMs, comm: 5.20, samp: 86.70, misc: 1.082 }, baseTotal);
+
+        const nonCompPct = (((curTotal - computeMs) / curTotal) * 100).toFixed(1);
+        const speedup = (baseTotal / curTotal).toFixed(2);
+        elWfStats.innerHTML =
+          `<div class="stat-card"><div class="stat-k">当前单步估算耗时</div><div class="stat-v ${curTotal < 14 ? "ok" : "bad"}">${curTotal.toFixed(2)} ms</div></div>` +
+          `<div class="stat-card"><div class="stat-k">非计算辅助开销占比</div><div class="stat-v ${Number(nonCompPct) < 12 ? "ok" : "warn"}">${nonCompPct}%</div></div>` +
+          `<div class="stat-card"><div class="stat-k">相对无优化基线提速</div><div class="stat-v ok">${speedup}×</div></div>`;
+
+        elWfCap.textContent = !cbTopp.checked
+          ? "关闭 Top-64 证书后，86.7 ms 全词表 top_p 排序直接淹没了所有模型计算与通信优化！"
+          : (!cbPeer.checked
+            ? "关闭无锁 PeerNorm 后，128 次跨卡 HCCL AllReduce 占据近 30% 耗时，拖垮单步 Roofline 效率。"
+            : "四项优化全开后，TP4 通信、采样、拒绝与 D2D 拷贝合计不足 1 ms，单步耗时紧紧贴合 64 层核心计算地板。");
+      }
+
+      [cbPeer, cbTopp, cbRej, cbD2d].forEach((cb) => cb.addEventListener("change", renderWf));
+      document.getElementById("wf-all-off").addEventListener("click", () => {
+        cbPeer.checked = cbTopp.checked = cbRej.checked = cbD2d.checked = false;
+        renderWf();
+      });
+      document.getElementById("wf-all-on").addEventListener("click", () => {
+        cbPeer.checked = cbTopp.checked = cbRej.checked = cbD2d.checked = true;
+        renderWf();
+      });
+      renderWf();
+    })();
+  </script>
+</body>
+</html>

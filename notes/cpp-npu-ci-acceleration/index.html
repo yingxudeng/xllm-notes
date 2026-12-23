@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="大型 C++/Python/NPU 推理框架 CI 与单测提速实战：CTest GROUPED 分组、NPU_EXCLUSIVE 替代 RUN_SERIAL、ISOLATE_CASES 隔离 fork、SHARDS+LPT 调度，以及基于内容指纹的持久化构建缓存。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="大型 C++/NPU 推理框架 CI 与单测加速实战 · xLLM Notes">
+  <meta property="og:description" content="CTest 分组与资源锁调度、SHA-256 内容指纹缓存、HBM 预算多 worker pytest 与单测防膨胀门禁全解析，附 CTest 调度器交互甘特图。">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
+  <title>大型 C++/NPU 推理框架 CI 与单测加速实战 · xLLM Notes</title>
+  <link rel="stylesheet" href="../../assets/theme.css">
+  <style>
+    .gantt-lanes {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      margin: 8px 0 14px;
+    }
+    .gantt-row {
+      display: grid;
+      grid-template-columns: 96px 1fr;
+      gap: 10px;
+      align-items: center;
+    }
+    .gantt-lbl {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .gantt-track {
+      position: relative;
+      height: 32px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--surface-alt);
+      overflow: hidden;
+    }
+    .g-bar {
+      position: absolute;
+      top: 3px;
+      bottom: 3px;
+      border-radius: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 5px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #fff;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .g-bar.cpu { background: var(--accent); }
+    .g-bar.npu { background: var(--ok); }
+    .g-bar.heavy { background: var(--terra); }
+    .g-bar.serial { background: var(--danger); }
+    .g-bar.idle {
+      background: repeating-linear-gradient(
+        -45deg,
+        var(--danger-soft),
+        var(--danger-soft) 5px,
+        var(--surface-alt) 5px,
+        var(--surface-alt) 10px
+      );
+      border: 1px dashed var(--danger);
+      color: var(--danger);
+    }
+    .gantt-ruler {
+      display: grid;
+      grid-template-columns: 96px 1fr;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--subtle);
+      margin-bottom: 10px;
+    }
+    .gantt-ticks { display: flex; justify-content: space-between; }
+    .stat-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .stat-card {
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+    }
+    .stat-k { font-size: 11.5px; color: var(--muted); }
+    .stat-v { font-family: var(--font-mono); font-size: 15px; font-weight: 700; color: var(--ink); margin-top: 3px; }
+    .stat-v.ok { color: var(--ok); }
+    .stat-v.bad { color: var(--danger); }
+    @media (max-width: 720px) {
+      .gantt-row, .gantt-ruler { grid-template-columns: 1fr; gap: 3px; }
+      .stat-row { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-inner">
+      <span class="brand"><a href="../../">xLLM Notes</a></span>
+      <span class="crumb">/ notes / cpp-npu-ci-acceleration</span>
+    </div>
+  </div>
+
+  <div class="page">
+    <header>
+      <div class="eyebrow">Notes · Build &amp; CI Engineering · CMake / CTest / NPU</div>
+      <h1>大型 C++/NPU 推理框架 CI 与单测加速实战</h1>
+      <p class="subtitle">
+        随着推理框架演进，CI Stage2 很容易膨胀到动辄半小时以上：几千个 GTest 逐条起进程、滥用 <code>RUN_SERIAL</code> 把 CPU/NPU 一起卡死、Triton/Go/Cargo 反复冷编译、Python NPU 测试偶发退回单 worker 串行。本文沉淀一套零 C++ 运行时侵入、可安全拆成小 PR 回流上游的 CI 与构建提速方法论。
+      </p>
+      <div class="meta">
+        <span class="tag accent">Note</span>
+        <span class="tag">CMake / CTest</span>
+        <span class="tag">Build Cache</span>
+        <span class="tag">PR Workflow</span>
+        <span class="tag">2026-12-24</span>
+      </div>
+    </header>
+
+    <nav class="toc" aria-label="目录">
+      <a href="#ctest">1. CTest 调度五件套</a>
+      <a href="#gantt">2. 调度器甘特图对比</a>
+      <a href="#cache">3. 内容指纹持久化缓存</a>
+      <a href="#pytest">4. Python NPU 测试防串行退化</a>
+      <a href="#packaging">5. 链接、打包与 PR 工程纪律</a>
+    </nav>
+
+    <main>
+      <section id="ctest">
+        <h2>1. <code>cc_test</code> 调度五件套：别让 <code>RUN_SERIAL</code> 毁掉全机并行度</h2>
+        <p>
+          很多 C++/NPU 项目的单测慢，不是因为算子算得慢，而是因为 CTest 的调度语义写糙了：最典型的两个反模式是<strong>默认逐条用例起进程</strong>（加载一次动态库和运行时初始化就要几秒，乘以几千条用例就是数分钟纯启动税），以及为了避开 NPU 冲突给测试套上全局 <strong><code>RUN_SERIAL</code></strong>（导致这颗 NPU 测试跑的时候，整台机器的几十个 CPU 核全在干等）。
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>测试场景</th><th>正确 <code>cc_test</code> 标注</th><th>反模式（严禁）</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>多用例普通 C++ / NPU 测试</td>
+                <td>启用 <strong><code>GROUPED</code></strong> 合并进程启动（实战将全仓 CTest 条目从 <code>2,886 → 940</code>）</td>
+                <td>逐条用例起进程，白烧数分钟动态库加载与设备初始化税</td>
+              </tr>
+              <tr>
+                <td>含 <code>*DeathTest</code> 或裸 <code>fork()</code></td>
+                <td>自动隔离 <code>*DeathTest</code>；裸 <code>fork()</code> 用例显式列进 <strong><code>ISOLATE_CASES</code></strong></td>
+                <td>与普通用例同进程混跑，触发设备句柄与线程锁状态污染</td>
+              </tr>
+              <tr>
+                <td>真正需要独占全机 NPU 的重型测试（如 <code>acl_graph_task_update_test</code>）</td>
+                <td>用 <strong><code>NPU_EXCLUSIVE</code></strong>（基于 CTest <code>RESOURCE_GROUPS</code>，默认 <code>COST 300</code>），允许全部 CPU 测试并行推进</td>
+                <td>滥用全局 <strong><code>RUN_SERIAL</code></strong> 把全机 CPU/NPU 队列一并堵死</td>
+              </tr>
+              <tr>
+                <td>仅互斥局部共享资源（端口 / 共享内存 / KV 传输引擎）</td>
+                <td>用具名 <strong><code>RESOURCE_LOCK &lt;lock_name&gt;</code></strong>，并为被隔离的死亡/fork 子用例保留同名锁</td>
+                <td>用全局 <code>RUN_SERIAL</code> 粗暴兜底</td>
+              </tr>
+              <tr>
+                <td>单体超长尾耗时目标（如大型算子套件）</td>
+                <td>启用 <strong><code>SHARDS 2</code></strong> + 显式 <strong><code>COST</code></strong>，触发 CTest <span class="term" data-tip="Longest Processing Time first：优先发射高 COST 长作业，避免长尾测试晚发射拉长总耗时">LPT</span> 优先发射</td>
+                <td>不标 <code>COST</code>，让最慢的大作业排在最后单独拖尾巴</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="tabs">
+          <div class="tab-bar" role="tablist">
+            <button type="button" class="tab-btn" role="tab" data-tab="ct-bad" aria-selected="false"><span class="dot bad"></span>反模式：逐条起进程 + RUN_SERIAL</button>
+            <button type="button" class="tab-btn" role="tab" data-tab="ct-good" aria-selected="true"><span class="dot good"></span>标准写法：GROUPED + NPU_EXCLUSIVE + SHARDS</button>
+          </div>
+          <div class="tab-panel" data-panel="ct-bad" hidden>
+            <p>逐用例起进程放大加载税，<code>RUN_SERIAL</code> 让 64 核 CPU 在 NPU 测试期间完全闲置。</p>
+            <pre><code class="language-cpp">// CMakeLists.txt 反例：
+// 1. 无 GROUPED -> 拆成几十个独立 CTest 条目反复初始化 NPU runtime
+// 2. RUN_SERIAL -> 阻塞所有无关 CPU 单测
+set_tests_properties(acl_graph_task_update_test PROPERTIES RUN_SERIAL TRUE)</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="ct-good">
+            <p>按真实冲突面精细标注：NPU 独占不挡 CPU，死亡/fork 精准隔离，重型算子切片 + 高 COST 优先发射。</p>
+            <pre><code class="language-cpp">// CMakeLists.txt 正例：
+cc_test(
+  NAME acl_graph_task_update_test
+  GROUPED
+  NPU_EXCLUSIVE          // 仅独占 NPU RESOURCE_GROUPS，不阻塞 CPU 测试
+  COST 300
+)
+
+cc_test(
+  NAME npu_xllm_ops_test
+  GROUPED
+  SHARDS 2               // 拆成 2 个并行分片，触发 LPT 优先发射
+  COST 240
+  ISOLATE_CASES ForkedSubprocessSafetyTest
+  RESOURCE_LOCK shm_ipc_pool
+)</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="gantt">
+        <h2>2. 交互甘特图：看懂为什么 <code>NPU_EXCLUSIVE + LPT</code> 能砍半总耗时</h2>
+        <p>
+          切换下面两种调度模式，直观观察在 2 个 CPU 槽位 + 2 个 NPU 槽位的测试机上，<strong>全局 <code>RUN_SERIAL</code> + 无 <code>COST/SHARDS</code></strong> 与 <strong><code>GROUPED + NPU_EXCLUSIVE + SHARDS + LPT</code></strong> 的 makespan 差距：
+        </p>
+
+        <!-- Interactive Demo: CTest Parallel Scheduler Gantt -->
+        <div class="demo-box" id="ct-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互对比：CTest 并行调度器甘特图（2×CPU + 2×NPU） <span class="demo-badge">Makespan</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn danger-active" id="ct-mode-bad">传统：RUN_SERIAL + 未分片</button>
+              <button type="button" class="demo-btn" id="ct-mode-good">优化：GROUPED + NPU_EXCLUSIVE + LPT</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="gantt-ruler">
+              <span>执行槽位</span>
+              <div class="gantt-ticks"><span>0s</span><span>100s</span><span>200s</span><span>300s</span><span>400s</span><span>500s</span></div>
+            </div>
+            <div class="gantt-lanes" id="ct-lanes"></div>
+            <div class="stat-row" id="ct-stats"></div>
+          </div>
+          <div class="demo-caption" id="ct-caption"></div>
+        </div>
+      </section>
+
+      <section id="cache">
+        <h2>3. <code>XLLM_CACHE_ROOT</code>：可安全并发、自动失效的构建缓存契约</h2>
+        <p>
+          CI 提速的第二大头是消灭跨构建的重复编译（Triton NPU JIT、Go stdlib、Cargo target、Python 测试扩展）。但缓存一旦写脏，排查起来比慢构建还痛苦，因此必须守住四条工程铁律：
+        </p>
+        <ol>
+          <li><strong>统一目录与逃生阀：</strong>导出 <code>XLLM_CACHE_ROOT</code> 后，全部子缓存按子目录隔离（<code>toolchains / go-build / triton_npu / python_test_triton / python_test_ext / cargo_target</code>），支持显式关闭（<code>=0/off</code>）及只读挂载时自动静默回退到临时目录。</li>
+          <li><strong>SHA-256 工具链与源码指纹：</strong>所有二进制与 JIT 缓存必须把 <code>arch + Python/torch/torch_npu/triton 版本 + CANN version.info / bisheng 版本</code>（及源码哈希）一起算进 SHA-256 指纹——任何底包或编译器升级自动换槽，绝不复用陈旧 ABI 产物。</li>
+          <li><strong>原子落盘与带标记清理：</strong>遵循“先写产物、最后落 <code>.cache_fingerprint</code>”的原子提交顺序；LRU 清理只允许回收带自有标记文件的目录，防误删宿主目录。</li>
+          <li><strong>并发锁与槽位隔离：</strong>多进程共享目录（如 Cargo target）用 CMake <code>file(LOCK ... GUARD PROCESS)</code> 护住构建与拷贝临界区；并发 NPU Python worker 按 <code>slot_&lt;idx&gt;</code> 分配独立 <code>TRITON_CACHE_DIR</code>，实现零写竞争。</li>
+        </ol>
+      </section>
+
+      <section id="pytest">
+        <h2>4. Python NPU 单测防“静默退回单 worker 串行”</h2>
+        <p>
+          在 NPU 机器上跑大规模 pytest 时，经常遇到一次莫名其妙的 3× 变慢——细查才发现并发探测脚本退回到了单 worker 串行模式。常见根因与对策：
+        </p>
+        <ul>
+          <li><strong>紧邻前序测试退出后的显存释放延迟：</strong>首次跑 <code>npu-smi</code> 探测若显示 0 张空闲卡，不要立刻退回串行——加一次 <code>3 × 1s</code> 短重试，并在选卡与 HBM 预算计算间复用单次探测结果。</li>
+          <li><strong>按 HBM 预算单卡多 worker 并发：</strong>现代 64 GiB NPU 卡单跑 1 个 pytest worker 极度浪费；按每 worker <code>10 GiB</code> 预算可在单 Die 稳定开到 <code>6 workers/die</code>，配合内置蛇形 <code>nodeid</code> 分片把巨型测试文件打散。</li>
+          <li><strong>跳过非 NPU 用例防误触 fallback：</strong>过滤掉被标记 skip 的纯 CPU / 不适用用例，避免它们无意义地触发 <code>npu-fallback</code> 重跑。</li>
+        </ul>
+      </section>
+
+      <section id="packaging">
+        <h2>5. 链接、打包与多分支 PR 工程纪律</h2>
+        <div class="two-col">
+          <div class="panel">
+            <h3>Wheel 打包与并行链接防 OOM</h3>
+            <p>
+              ① 提速 Python wheel zip 压缩时，仅 patch <code>WheelFile.__init__</code> 对 <code>ZipInfo</code> 路径无效——必须子类化 <code>WheelFile.open(..., "w")</code> 透传 <code>compresslevel=3</code>。<br>
+              ② <code>FastEggInfo</code> 必须忽略陈旧 <code>SOURCES.txt</code>，且需经真实 <code>bdist_wheel</code> 对比 <code>FAST=0 vs FAST=1</code> <strong>100% 逐文件一致</strong>。<br>
+              ③ 合并 <code>cmake --build</code> 时通过 <code>CMAKE_JOB_POOLS</code> + <code>CMAKE_JOB_POOL_LINK</code> 限流并行链接防内存爆炸，并在 <code>try/finally</code> 中保证构建失败时也落盘已完成缓存。
+            </p>
+          </div>
+          <div class="panel">
+            <h3>上游可合入 PR 拆分与防膨胀门禁</h3>
+            <p>
+              ① <strong>零侵入先拆：</strong>把零 C++ 运行时改动的 Python/CMake 提速拆成小 PR，审得快、回退零风险。<br>
+              ② <strong>单测预算门禁：</strong>控制每个 PR 的新增文件数、净增用例数与测试净增行数（如 <code>&lt;= 250</code> 行），优先向已有测试文件补高质量行为用例，拒绝无脑堆测试代码。<br>
+              ③ <strong>N-Way 零冲突预检：</strong>并行拆多个相邻分支时，用 <code>git merge-tree --write-tree</code> 提前验两两与全链合并零冲突，大幅减轻合入返工。
+            </p>
+          </div>
+        </div>
+        <pre><code class="language-bash"># 无工作区污染的 N-Way 零冲突预检（无需 checkout / merge）
+git merge-tree --write-tree main branch_a
+# 验证通过再链式校验后续分支，确保多 PR 任意合入顺序均无冲突</code></pre>
+      </section>
+
+      <div class="series-nav">
+        <div class="series-nav-title">延伸阅读 · 分布式服务与框架架构</div>
+        <div class="series-grid">
+          <a class="series-link" href="../pd-disagg-serving-pitfalls/">
+            <span class="series-role">分布式服务排障</span>
+            <span class="series-name">PD 分离集群生产排障原理</span>
+            <span class="series-hint">KV Credit 均分囤积、429 流控与 STALE_INCARNATION 死锁</span>
+          </a>
+          <a class="series-link" href="../ascend-910a3-kernel-pitfalls/">
+            <span class="series-role">算子与硬件踩坑</span>
+            <span class="series-name">Ascend 910 A3 算子调优踩坑与证伪笔记</span>
+            <span class="series-hint">冷 HBM 纪律、四字节投毒规范与 ELF AIV 体积审计</span>
+          </a>
+          <a class="series-link" href="../../tools/ascend-910a3-cheatsheet/">
+            <span class="series-role">一页速查工具</span>
+            <span class="series-name">Ascend 910 A3 / CANN 9 排障速查卡</span>
+            <span class="series-hint">14 条高频故障与上线前 6 项硬核自检清单</span>
+          </a>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script defer src="../../assets/article.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      const MAX_S = 500;
+      const PLANS = {
+        bad: {
+          lanes: [
+            {
+              name: "CPU Slot 1",
+              bars: [
+                { s: 0, d: 110, cls: "cpu", t: "CPU 碎进程 ×1200 (110s)" },
+                { s: 110, d: 120, cls: "idle", t: "被 RUN_SERIAL 阻塞干等!" },
+                { s: 230, d: 75, cls: "cpu", t: "剩余 CPU 单测 (75s)" }
+              ]
+            },
+            {
+              name: "CPU Slot 2",
+              bars: [
+                { s: 0, d: 105, cls: "cpu", t: "CPU 碎进程 ×1100 (105s)" },
+                { s: 110, d: 120, cls: "idle", t: "被 RUN_SERIAL 阻塞干等!" },
+                { s: 230, d: 70, cls: "cpu", t: "剩余 CPU 单测 (70s)" }
+              ]
+            },
+            {
+              name: "NPU Die 0",
+              bars: [
+                { s: 0, d: 95, cls: "npu", t: "NPU 碎用例 (95s)" },
+                { s: 110, d: 120, cls: "serial", t: "acl_graph (RUN_SERIAL 120s)" },
+                { s: 230, d: 240, cls: "heavy", t: "npu_ops 未分片且晚发射 (240s 长尾!)" }
+              ]
+            },
+            {
+              name: "NPU Die 1",
+              bars: [
+                { s: 0, d: 90, cls: "npu", t: "NPU 碎用例 (90s)" },
+                { s: 110, d: 120, cls: "serial", t: "acl_graph 独占 (120s)" },
+                { s: 230, d: 240, cls: "idle", t: "另一张卡闲置干等单分片结束!" }
+              ]
+            }
+          ],
+          stats: [
+            { k: "总 Makespan", v: "470 s", cls: "bad" },
+            { k: "CTest 进程启动条目", v: "2,886 条", cls: "bad" },
+            { k: "主要空泡来源", v: "RUN_SERIAL + 长尾未分片", cls: "bad" }
+          ],
+          cap: "传统调度：RUN_SERIAL 让全部 CPU 核在 110–230s 期间完全停摆；未分片的大算子套件又排在最后独吃单卡 240s，总耗时拖到 470s。"
+        },
+        good: {
+          lanes: [
+            {
+              name: "CPU Slot 1",
+              bars: [
+                { s: 0, d: 62, cls: "cpu", t: "GROUPED CPU 套件 A (62s)" },
+                { s: 62, d: 58, cls: "cpu", t: "GROUPED CPU 套件 B (58s)" }
+              ]
+            },
+            {
+              name: "CPU Slot 2",
+              bars: [
+                { s: 0, d: 60, cls: "cpu", t: "GROUPED CPU 套件 C (60s)" },
+                { s: 60, d: 56, cls: "cpu", t: "GROUPED + ISOLATE_CASES (56s)" }
+              ]
+            },
+            {
+              name: "NPU Die 0",
+              bars: [
+                { s: 0, d: 118, cls: "serial", t: "NPU_EXCLUSIVE (COST 300, 不挡CPU!)" },
+                { s: 118, d: 108, cls: "heavy", t: "npu_ops SHARD 1/2 (108s)" },
+                { s: 226, d: 34, cls: "npu", t: "GROUPED NPU" }
+              ]
+            },
+            {
+              name: "NPU Die 1",
+              bars: [
+                { s: 0, d: 118, cls: "serial", t: "NPU_EXCLUSIVE 独占槽位" },
+                { s: 118, d: 106, cls: "heavy", t: "npu_ops SHARD 2/2 (106s)" },
+                { s: 224, d: 36, cls: "npu", t: "GROUPED NPU" }
+              ]
+            }
+          ],
+          stats: [
+            { k: "总 Makespan", v: "260 s (-45%)", cls: "ok" },
+            { k: "CTest 进程启动条目", v: "940 条 (-67%)", cls: "ok" },
+            { k: "CPU/NPU 并发重叠", v: "零全局阻塞 · LPT 优先发射", cls: "ok" }
+          ],
+          cap: "优化调度：NPU_EXCLUSIVE 独占两张 NPU 时 CPU 照常满载跑完 GROUPED 套件；重型算子拆 SHARDS 2 + 高 COST 紧接着并行吃满双卡，总耗时从 470s 直降到 260s！"
+        }
+      };
+
+      let ctMode = "bad";
+      const btnBad = document.getElementById("ct-mode-bad");
+      const btnGood = document.getElementById("ct-mode-good");
+      const elLanes = document.getElementById("ct-lanes");
+      const elStats = document.getElementById("ct-stats");
+      const elCap = document.getElementById("ct-caption");
+
+      function renderCt() {
+        const p = PLANS[ctMode];
+        btnBad.className = "demo-btn" + (ctMode === "bad" ? " danger-active" : "");
+        btnGood.className = "demo-btn" + (ctMode === "good" ? " ok-active" : "");
+
+        elLanes.innerHTML = p.lanes.map((lane) => {
+          const bars = lane.bars.map((b) => {
+            const left = ((b.s / MAX_S) * 100).toFixed(2);
+            const width = ((b.d / MAX_S) * 100).toFixed(2);
+            return `<div class="g-bar ${b.cls}" style="left:${left}%;width:${width}%" title="${b.t}">${b.t}</div>`;
+          }).join("");
+          return `<div class="gantt-row"><div class="gantt-lbl">${lane.name}</div><div class="gantt-track">${bars}</div></div>`;
+        }).join("");
+
+        elStats.innerHTML = p.stats.map((s) => (
+          `<div class="stat-card"><div class="stat-k">${s.k}</div><div class="stat-v ${s.cls}">${s.v}</div></div>`
+        )).join("");
+        elCap.textContent = p.cap;
+      }
+
+      btnBad.addEventListener("click", () => { ctMode = "bad"; renderCt(); });
+      btnGood.addEventListener("click", () => { ctMode = "good"; renderCt(); });
+      renderCt();
+    })();
+  </script>
+</body>
+</html>

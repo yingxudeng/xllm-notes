@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="分布式 Prefill/Decode 分离推理集群的高频线上排障原理：多空闲 Router 均分 KV Credit 导致并发卡死、长上下文 429 与 1 GiB 内存预算校验、以及 etcd_ttl + watchdog 引发的 STALE_INCARNATION 三元死锁。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="PD 分离集群生产排障原理：信用分片、429 流控与租约死锁 · xLLM Notes">
+  <meta property="og:description" content="解析 Prefill/Decode 分离服务线上四大经典故障与根治方法，附 KV Credit 分片模拟器与 STALE_INCARNATION 三元死锁步进演示。">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
+  <title>PD 分离集群生产排障原理：信用分片、429 流控与租约死锁 · xLLM Notes</title>
+  <link rel="stylesheet" href="../../assets/theme.css">
+  <style>
+    .ctrl-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px 14px;
+      margin-bottom: 14px;
+    }
+    .ctrl-item { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; }
+    .ctrl-head { display: flex; justify-content: space-between; font-weight: 600; color: var(--ink); }
+    .ctrl-val { font-family: var(--font-mono); color: var(--accent); }
+    .ctrl-item input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+    .router-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 7px;
+      margin-bottom: 12px;
+    }
+    .r-box {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      padding: 8px 8px;
+      background: var(--bg);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-align: center;
+    }
+    .r-box.hot { border-color: var(--accent); background: var(--accent-soft); color: var(--ink); }
+    .r-box.idle { border-color: var(--terra-border); background: var(--terra-soft); color: var(--terra); }
+    .r-box.ok { border-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
+    .r-name { font-weight: 700; margin-bottom: 3px; }
+    .stat-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .stat-card {
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+    }
+    .stat-k { font-size: 11.5px; color: var(--muted); }
+    .stat-v { font-family: var(--font-mono); font-size: 15px; font-weight: 700; color: var(--ink); margin-top: 3px; }
+    .stat-v.ok { color: var(--ok); }
+    .stat-v.warn { color: var(--terra); }
+    .stat-v.bad { color: var(--danger); }
+
+    /* Deadlock stepper */
+    .dl-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .dl-card {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 11px 12px;
+      background: var(--bg);
+      transition: all 0.16s ease;
+    }
+    .dl-card.ok { border-color: var(--ok); background: var(--ok-soft); }
+    .dl-card.warn { border-color: var(--terra); background: var(--terra-soft); }
+    .dl-card.bad { border-color: var(--danger); background: var(--danger-soft); }
+    .dl-title { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--ink); margin-bottom: 5px; }
+    .dl-body { font-size: 12.5px; color: var(--ink-soft); line-height: 1.5; min-height: 54px; }
+    .step-dots { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .step-dot {
+      padding: 3px 9px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .step-dot.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    @media (max-width: 760px) {
+      .ctrl-grid, .stat-row, .dl-grid { grid-template-columns: 1fr; }
+      .router-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-inner">
+      <span class="brand"><a href="../../">xLLM Notes</a></span>
+      <span class="crumb">/ notes / pd-disagg-serving-pitfalls</span>
+    </div>
+  </div>
+
+  <div class="page">
+    <header>
+      <div class="eyebrow">Notes · Distributed Serving · Prefill-Decode Disaggregation</div>
+      <h1>PD 分离集群生产排障原理：信用分片、429 流控与租约死锁</h1>
+      <p class="subtitle">
+        在大规模 Prefill / Decode 分离服务（Engine + Router / Coordinator + etcd）上，线上事故很少来自模型算子本身，反而频繁出在控制面的配额分片、内存预算校验与服务发现租约时序。本文提炼四类高频生产故障的底层机理与无停机排障法。
+      </p>
+      <div class="meta">
+        <span class="tag accent">Note</span>
+        <span class="tag">PD Disaggregation</span>
+        <span class="tag">Credit Sharding</span>
+        <span class="tag">etcd Lease</span>
+        <span class="tag">2026-12-24</span>
+      </div>
+    </header>
+
+    <nav class="toc" aria-label="目录">
+      <a href="#topology">1. 控制面与数据面拓扑</a>
+      <a href="#credit">2. 多空闲 Router 均分信用</a>
+      <a href="#flow429">3. 长上下文 429 与 1 GiB 预算雷区</a>
+      <a href="#incarnation">4. STALE_INCARNATION 三元死锁</a>
+      <a href="#matrix">5. 黄金指标速查矩阵</a>
+    </nav>
+
+    <main>
+      <section id="topology">
+        <h2>1. 控制面与数据面分工</h2>
+        <p>
+          典型的 xLLM PD 分离集群把计算节点和控制面服务分成两套进程同机部署：
+        </p>
+        <ul>
+          <li><strong>Prefill 节点：</strong>运行 Prefill Engine（负责 prompt 计算与 KV 推送）+ <code>Coordinator</code> 控制进程（通过 <span class="term" data-tip="分布式强一致键值存储，用于 Prefill/Decode 实例注册、Leader 选举与租约续期">etcd</span> 选出 Leader，统一向各 Router 发放 KV Block 信用额度 <code>credit</code>）。</li>
+          <li><strong>Decode 节点：</strong>运行 Decode Engine（负责自回归生成）+ <code>Router</code> 接入进程（承接外部推理流量、做租户排队流控、按持有信用向 Prefill/Decode 派发请求）。</li>
+        </ul>
+        <div class="callout">
+          <strong>运维铁律（引擎与控制面解耦）：</strong>只改 Router / Coordinator 调度或流控参数时，<strong>绝不要触发全容器滚动重启</strong>——重建引擎意味着白白烧掉 10–12 分钟静态算子重编与服务抖动；应只平滑热重启控制面进程（Engine 零重启）。
+        </div>
+      </section>
+
+      <section id="credit">
+        <h2>2. 并发死活上不去？检查 <code>active_routers</code> 信用均分</h2>
+        <p>
+          <strong>经典诡异现象：</strong>明明有 10 台空闲 Decode 节点，底层 KV Cache 利用率不到 <code>15%</code>，但并发数（<code>v2_dispatched_requests</code>）死死卡在 20–30 条上不去，同时监控里 <code>batch_wallet_wait</code> 和 <code>queue_wait</code> P90 飙升到数秒。
+        </p>
+        <p>
+          <strong>根因：</strong>Coordinator 发放 KV credit 时，会按当前在 etcd 注册存活的 <code>active_routers = N</code> 把每台 Decode 引擎的可用 KV 配额<strong>平均切成 <code>1/N</code></strong>。如果在单入口压测或负载均衡未打散的情况下，10 台 Decode 容器都默认拉起了 Router 进程，但流量只打到了其中 1 台，那么另外 9 台“空闲 Router”就会白白囤走集群 <strong><code>90%</code></strong> 的 KV 信用！
+        </p>
+        <p>
+          再加上 25K 长上下文单条请求就要吃掉 ~200 个 KV block（<code>block_size=128</code>），单台入口 Router 分到的 <code>1/10</code> 额度瞬间见底，整片集群陷入“显存明明很空，钱包却没额度”的假死状态。拖动下方模拟器直观看信用囤积效应：
+        </p>
+
+        <!-- Interactive Demo 1: KV Credit Sharding & 429 Simulator -->
+        <div class="demo-box" id="cr-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互模拟：KV Credit 分片囤积与长上下文 429 边界 <span class="demo-badge">10× Decode Pool</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn danger-active" id="cr-preset-bug">典型事故（10 Router / 单入口）</button>
+              <button type="button" class="demo-btn" id="cr-preset-lb">永久根治（LB 打散全 10 台）</button>
+              <button type="button" class="demo-btn" id="cr-preset-one">单入口应急（仅留 1 Router）</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="ctrl-grid">
+              <label class="ctrl-item">
+                <span class="ctrl-head"><span>注册存活 Router <code>N</code></span><span class="ctrl-val" id="cr-n-val">10</span></span>
+                <input type="range" id="cr-n-rng" min="1" max="10" value="10">
+              </label>
+              <label class="ctrl-item">
+                <span class="ctrl-head"><span>实际承接流量 Router</span><span class="ctrl-val" id="cr-act-val">1</span></span>
+                <input type="range" id="cr-act-rng" min="1" max="10" value="1">
+              </label>
+              <label class="ctrl-item">
+                <span class="ctrl-head"><span>平均 Prompt 长度</span><span class="ctrl-val" id="cr-len-val">25,600 tok</span></span>
+                <input type="range" id="cr-len-rng" min="2" max="32" step="2" value="25">
+              </label>
+            </div>
+            <div class="router-grid" id="cr-routers"></div>
+            <div class="stat-row" id="cr-stats"></div>
+          </div>
+          <div class="demo-caption" id="cr-caption"></div>
+        </div>
+
+        <p><strong>三条根治路线（按推荐顺序）：</strong></p>
+        <ol>
+          <li><strong>永久架构解法：</strong>在接入层负载均衡上把流量均匀打散到全部 <code>N</code> 台 Router，让每个 Router 的信用都转起来，扩缩容永不踩坑；</li>
+          <li><strong>控制面源码治理：</strong>改造 Coordinator 信用分配器，按滑动窗口内真实有请求流量的活跃 Router 动态分配配额（空闲 Router 只保留 1 个最小保底 grant）；</li>
+          <li><strong>单入口压测应急：</strong>若仅用单台入口机压测，暂停其余空闲 Decode 节点上的 Router 进程及其保活定时任务，使 <code>active_routers → 1</code>（切勿碰引擎进程）。</li>
+        </ol>
+      </section>
+
+      <section id="flow429">
+        <h2>3. 长上下文 <code>429</code> 与 <code>1 GiB</code> 内存预算校验雷区</h2>
+        <p>
+          在高并发长上下文场景（如 25K prompt、目标 100 QPS），流控层有两个连环暗坑：
+        </p>
+        <ol>
+          <li>
+            <strong>默认 2M 单租户排队 Token 上限极易撞爆：</strong>当监控出现 <code>429 QUEUE_CAPACITY_EXHAUSTED</code> 且 <code>flow_capacity_rejected_total_flow_max_queued_tokens_per_tenant &gt; 0</code>，但排队请求数远低于 <code>flow_max_queued_requests</code> 时，原因就是 <code>25K × 80 条 = 2M tokens</code> 已经打满。需同步把 <code>--flow_max_queued_tokens_per_tenant</code>、<code>--flow_max_queued_prompt_tokens</code> 与 <code>--flow_max_model_queued_prompt_tokens</code> 放宽至 <code>33554432</code>（32M），并在 Prefill / Decode 两侧对称调大单租户 credit 上限（<code>--batch_credit_max_grant_units*=8192</code>，默认 <code>1024</code> 仅够 131K KV tokens）。
+          </li>
+          <li>
+            <strong>盲目调大 <code>queued_bytes</code> 会触发启动 FATAL 崩溃：</strong>很多人顺手把 <code>--flow_max_queued_bytes</code> 也调成 <code>1 GiB</code>，结果 Router 重启直接报错退出——因为流控队列启动时有硬校验：
+            <pre><code class="language-cpp">// flow_control_queue 启动内存预算硬校验（默认预算 1 GiB）
+CHECK_LE(
+    flow_max_queued_bytes + flow_max_dispatched_contexts * dispatched_context_bytes,
+    service_memory_budget_bytes /* default = 1 GiB */
+);</code></pre>
+            <strong>正确做法：</strong>保留 <code>--flow_max_*queued_bytes</code> 默认 <code>512 MiB</code> 不动（或同步提高总内存预算），只放宽 token 数与请求数上限。
+          </li>
+        </ol>
+      </section>
+
+      <section id="incarnation">
+        <h2>4. <code>STALE_INCARNATION</code> 三元死锁：为什么重启后一直 503</h2>
+        <p>
+          <strong>故障现场：</strong>滚动发布或重启 Prefill 实例后，Router 健康检查 <code>/readyz</code> 持续返回 <code>503</code>，指标显示 <code>schedulable_prefill = 0</code>，Leader 指标 <code>heartbeat_total_stale_incarnation</code> 持续飙升，引擎日志反复打印 <code>STALE_INCARNATION</code> 或 <code>LinkCluster endpoint mismatch</code>。
+        </p>
+        <p>
+          这不是单个 Bug，而是三个机制撞在一起形成的<strong>三元死锁</strong>：
+        </p>
+        <ol>
+          <li><strong><code>etcd_ttl = 300s</code> 大于引擎重启时间（~180s）：</strong>老 Prefill 退出后租约还没过期，新 Prefill 原地以相同 key 覆写注册——etcd 产生的是 <code>PUT</code> 覆盖而非 <code>DELETE + PUT</code>，某些旧版 watch 逻辑会漏掉换代事件。</li>
+          <li><strong>保活 <code>watchdog</code> 秒级拉活控制进程：</strong>运维执行容器 <code>Stop</code> 停服时，后台 crontab 每分钟执行的保活脚本在几秒内就把控制进程重新拉活，继续把旧 <code>incarnation_id</code> 钉在内存里。</li>
+          <li><strong><code>Start</code> 不重建已存活进程：</strong>随后执行 <code>Start</code> 时，发现端口进程已经活着就直接跳过重启，导致控制面和引擎永远卡在新旧 <code>incarnation_id</code> 错位上。</li>
+        </ol>
+
+        <!-- Interactive Demo 2: STALE_INCARNATION Stepper -->
+        <div class="demo-box" id="dl-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互步进：<code>STALE_INCARNATION</code> 三元死锁 vs 干净恢复 <span class="demo-badge">Stepper</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn danger-active" id="dl-mode-bug">踩坑路径（TTL=300s + Stop/Start）</button>
+              <button type="button" class="demo-btn" id="dl-mode-ok">正确路径（TTL=30s + 等归零 + 重建）</button>
+              <button type="button" class="demo-btn" id="dl-next">下一步</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="dl-grid" id="dl-cards"></div>
+            <div class="step-dots" id="dl-dots"></div>
+          </div>
+          <div class="demo-caption" id="dl-caption"></div>
+        </div>
+
+        <div class="callout warning">
+          <strong>应急恢复口诀：</strong>遇到 <code>STALE_INCARNATION</code> 时<strong>切勿顺手重启 Decode 容器</strong>（否则再多等 12 分钟静态核编译）。先直查 etcd v3 KV 确认残留 key，对 Prefill 分组严格执行 <strong>停服 → 等 etcd key 归零 → 强制重建控制进程（<code>ReStart</code> 而非 <code>Start</code>）</strong>；长期配置把 <code>--etcd_ttl</code> 从 <code>300</code> 降到 <code>30–60s</code>（严格小于引擎重启耗时），彻底消灭覆盖竞态。
+        </div>
+      </section>
+
+      <section id="matrix">
+        <h2>5. 线上黄金指标速查矩阵</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>指标 / 日志症状</th><th>真实根因</th><th>处置动作</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>429 QUEUE_CAPACITY_EXHAUSTED</code> 且排队请求数远未满</td>
+                <td>长上下文撞破默认 <code>2M</code> 排队 Token 上限</td>
+                <td>放宽 <code>flow_max_queued_tokens*</code> 至 <code>32M</code>，保持 <code>queued_bytes=512 MiB</code></td>
+              </tr>
+              <tr>
+                <td>并发卡在 20–30、KV 利用率 <code>&lt;15%</code>、<code>batch_wallet_wait</code> 飙升、<code>active_routers &gt; 1</code></td>
+                <td>多空闲 Router 均分并囤积 KV Credit</td>
+                <td>LB 打散到全部 Router，或源码改为按活跃流量动态配额</td>
+              </tr>
+              <tr>
+                <td>长上下文单 D 并发卡在 ~5、<code>router_credit_available_units</code> 偏小</td>
+                <td>单租户单次 grant 上限默认 <code>1024</code>（仅 131K tokens）</td>
+                <td>Prefill/Decode 两侧同步调大 <code>batch_credit_max_grant_units*=8192</code></td>
+              </tr>
+              <tr>
+                <td>改完配置重启 Router 立即报 <code>flow_control_queue.cpp</code> FATAL</td>
+                <td><code>queued_bytes + contexts × ctx_bytes &gt; 1 GiB</code> 预算</td>
+                <td>恢复 <code>queued_bytes</code> 默认 <code>512 MiB</code> 或同步调大总预算</td>
+              </tr>
+              <tr>
+                <td><code>/readyz 503</code>、<code>schedulable_prefill=0</code>、<code>STALE_INCARNATION</code></td>
+                <td><code>etcd_ttl &gt; 重启耗时</code> + watchdog 留存旧代号</td>
+                <td>勿动 Decode；Prefill 停服等 etcd 归零后强制重建；长期降 <code>etcd_ttl=30–60s</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="series-nav">
+        <div class="series-nav-title">延伸阅读 · 全栈推理与工程基建</div>
+        <div class="series-grid">
+          <a class="series-link" href="../cpp-npu-ci-acceleration/">
+            <span class="series-role">CI 与工程提速</span>
+            <span class="series-name">大型 C++/NPU 推理框架 CI 与单测加速实战</span>
+            <span class="series-hint">CTest 分组、NPU_EXCLUSIVE 资源锁与内容指纹构建缓存</span>
+          </a>
+          <a class="series-link" href="../xllm-execution-pipeline/">
+            <span class="series-role">引擎执行主干</span>
+            <span class="series-name">xLLM NPU 推理执行主干</span>
+            <span class="series-hint">从 batch 调度到 prepare / forward / sample 全链</span>
+          </a>
+          <a class="series-link" href="../../tools/roofline-memory-calc/">
+            <span class="series-role">容量规划工具</span>
+            <span class="series-name">LLM 混合模型显存与 Roofline 估算器</span>
+            <span class="series-hint">算清单卡 KV / Linear 槽位上限与并发边界</span>
+          </a>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script defer src="../../assets/article.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      /* ========== Demo 1: KV Credit Sharding & 429 Simulator ========== */
+      const CLUSTER_KV_BLOCKS = 60000; // 10 Decode engines × 6000 blocks each
+      const BLOCK_SIZE = 128;
+      const QUEUE_TOK_LIMIT_DEFAULT = 2_000_000;
+
+      const rngN = document.getElementById("cr-n-rng");
+      const rngAct = document.getElementById("cr-act-rng");
+      const rngLen = document.getElementById("cr-len-rng");
+      const valN = document.getElementById("cr-n-val");
+      const valAct = document.getElementById("cr-act-val");
+      const valLen = document.getElementById("cr-len-val");
+      const elRouters = document.getElementById("cr-routers");
+      const elStats = document.getElementById("cr-stats");
+      const elCap = document.getElementById("cr-caption");
+      const btnBug = document.getElementById("cr-preset-bug");
+      const btnLb = document.getElementById("cr-preset-lb");
+      const btnOne = document.getElementById("cr-preset-one");
+
+      function renderCredit() {
+        const N = parseInt(rngN.value, 10);
+        if (parseInt(rngAct.value, 10) > N) rngAct.value = String(N);
+        rngAct.max = String(N);
+        const act = parseInt(rngAct.value, 10);
+        const promptK = parseInt(rngLen.value, 10);
+        const promptTok = promptK * 1024;
+        const blocksPerReq = Math.ceil(promptTok / BLOCK_SIZE);
+
+        valN.textContent = `${N} 台`;
+        valAct.textContent = `${act} / ${N} 台`;
+        valLen.textContent = `${promptTok.toLocaleString("en-US")} tok`;
+
+        const perRouterBlocks = Math.floor(CLUSTER_KV_BLOCKS / N);
+        const effectiveBlocks = perRouterBlocks * act;
+        const wastedPct = Math.round(((N - act) / N) * 100);
+        const maxClusterConc = Math.floor(CLUSTER_KV_BLOCKS / blocksPerReq);
+        const effConc = Math.floor(effectiveBlocks / blocksPerReq);
+        const queue429Reqs = Math.floor(QUEUE_TOK_LIMIT_DEFAULT / promptTok);
+
+        elRouters.innerHTML = Array.from({ length: N }, (_, i) => {
+          const isHot = i < act;
+          const cls = isHot ? (wastedPct === 0 ? "ok" : "hot") : "idle";
+          return (
+            `<div class="r-box ${cls}">` +
+            `<div class="r-name">Router #${i + 1}</div>` +
+            `<div>${perRouterBlocks} blk</div>` +
+            `<div>${isHot ? "承接流量" : "空闲囤积!"}</div>` +
+            `</div>`
+          );
+        }).join("");
+
+        elStats.innerHTML =
+          `<div class="stat-card"><div class="stat-k">集群有效并发上限（理论 ${maxClusterConc}）</div><div class="stat-v ${wastedPct >= 50 ? "bad" : wastedPct > 0 ? "warn" : "ok"}">${effConc} 并发（利用率 ${100 - wastedPct}%）</div></div>` +
+          `<div class="stat-card"><div class="stat-k">空闲 Router 囤积浪费配额</div><div class="stat-v ${wastedPct > 0 ? "bad" : "ok"}">${wastedPct}%（${(N - act) * perRouterBlocks} blk）</div></div>` +
+          `<div class="stat-card"><div class="stat-k">默认 2M Token 队列触发 429 阈值</div><div class="stat-v ${queue429Reqs < 100 ? "warn" : "ok"}">仅 ${queue429Reqs} 条排队即 429</div></div>`;
+
+        elCap.textContent = wastedPct > 0
+          ? `信用被稀释成 1/${N}：有 ${N - act} 台无流量 Router 白白锁住 ${wastedPct}% 的 KV 配额！单条 ${promptK}K 请求占 ${blocksPerReq} blocks，导致集群真实并发被腰斩到 ${effConc}；同时默认 2M token 队列只塞得下 ${queue429Reqs} 条请求就会爆 429。`
+          : `配额 100% 满载利用：全部 ${N} 台注册 Router 均承接流量，集群可稳定支撑 ${effConc} 路 ${promptK}K 并发；若单条 prompt 较长，仍需把排队 token 上限从 2M 放宽到 32M 防 429。`;
+
+        btnBug.className = "demo-btn" + (N === 10 && act === 1 ? " danger-active" : "");
+        btnLb.className = "demo-btn" + (N === 10 && act === 10 ? " ok-active" : "");
+        btnOne.className = "demo-btn" + (N === 1 && act === 1 ? " ok-active" : "");
+      }
+
+      btnBug.addEventListener("click", () => { rngN.value = "10"; rngAct.max = "10"; rngAct.value = "1"; rngLen.value = "25"; renderCredit(); });
+      btnLb.addEventListener("click", () => { rngN.value = "10"; rngAct.max = "10"; rngAct.value = "10"; renderCredit(); });
+      btnOne.addEventListener("click", () => { rngN.value = "1"; rngAct.max = "1"; rngAct.value = "1"; renderCredit(); });
+      rngN.addEventListener("input", renderCredit);
+      rngAct.addEventListener("input", renderCredit);
+      rngLen.addEventListener("input", renderCredit);
+      renderCredit();
+
+      /* ========== Demo 2: STALE_INCARNATION Stepper ========== */
+      const DL_STEPS = {
+        bug: [
+          {
+            label: "0. 正常",
+            cards: [
+              { t: "etcd (TTL=300s)", cls: "ok", b: "PREFILL:p0 -> inc=101，租约剩余 295s" },
+              { t: "Prefill 引擎", cls: "ok", b: "运行中，incarnation=101" },
+              { t: "Coordinator / Router", cls: "ok", b: "持有 inc=101，/readyz = 200" }
+            ],
+            cap: "初始稳态：所有组件一致持有 incarnation=101，但 etcd_ttl 设成了过长的 300 秒。"
+          },
+          {
+            label: "1. Stop 停服",
+            cards: [
+              { t: "etcd (TTL=300s)", cls: "warn", b: "key 未删除！旧租约 inc=101 还有 280s 才过期" },
+              { t: "Prefill 引擎", cls: "warn", b: "已停止，准备拉起新版本" },
+              { t: "Coordinator / Watchdog", cls: "bad", b: "Stop 几秒后 watchdog 自动把旧 :8988 拉活，死抱 inc=101！" }
+            ],
+            cap: "致命点 ①：Stop 没有清掉 etcd 租约，同时定时保活脚本秒级拉活了控制进程，内存里依然锁着旧代号 101。"
+          },
+          {
+            label: "2. 180s 后 Start",
+            cards: [
+              { t: "etcd (TTL=300s)", cls: "bad", b: "原地 PUT 覆写 inc=102（无 DELETE 事件！旧 watch 漏接）" },
+              { t: "Prefill 引擎", cls: "ok", b: "新引擎就绪，上报 incarnation=102" },
+              { t: "Coordinator / Router", cls: "bad", b: "Start 见 :8988 已存活直接跳过重启！仍认 inc=101" }
+            ],
+            cap: "致命点 ②+③：引擎 3 分钟就重启好了（小于 300s TTL），原地覆写 key 没发 DELETE；Start 又没重建存活的 :8988。"
+          },
+          {
+            label: "3. 锁死 503",
+            cards: [
+              { t: "etcd", cls: "warn", b: "key=102 存在，但控制面状态已脱节" },
+              { t: "Prefill 引擎", cls: "bad", b: "持续报 STALE_INCARNATION / endpoint mismatch" },
+              { t: "Router /readyz", cls: "bad", b: "schedulable_prefill=0 → 全线 503！" }
+            ],
+            cap: "结果：三元死锁成形，服务持续 503；若此时误重启 Decode 容器，还会白白多烧 12 分钟静态核编译。"
+          }
+        ],
+        ok: [
+          {
+            label: "0. 降 TTL",
+            cards: [
+              { t: "etcd (TTL=30s)", cls: "ok", b: "PREFILL:p0 -> inc=101，TTL 严控在 30–60s" },
+              { t: "Prefill 引擎", cls: "ok", b: "运行中，incarnation=101" },
+              { t: "Coordinator / Router", cls: "ok", b: "持有 inc=101，/readyz = 200" }
+            ],
+            cap: "预防前提：把 --etcd_ttl 设为 30–60s，确保严格小于引擎重启耗时（~180s）。"
+          },
+          {
+            label: "1. Stop 等归零",
+            cards: [
+              { t: "etcd (TTL=30s)", cls: "ok", b: "30s 后租约自然过期触发 DELETE，旧 key 归零！" },
+              { t: "Prefill 引擎", cls: "warn", b: "已停止，等待更新" },
+              { t: "Decode 组", cls: "ok", b: "纹丝不动，零静态核重编" }
+            ],
+            cap: "正确动作 ①：停 Prefill 后直查 etcd 确认旧租约已归零触发 DELETE；全程不碰 Decode 组。"
+          },
+          {
+            label: "2. 强制 ReStart",
+            cards: [
+              { t: "etcd (TTL=30s)", cls: "ok", b: "全新创建 key -> inc=102，干净通知全部 watcher" },
+              { t: "Prefill 引擎", cls: "ok", b: "新引擎启动，上报 inc=102" },
+              { t: "Coordinator / Router", cls: "ok", b: "ReStart 杀掉重建 :8988，全新加载 inc=102" }
+            ],
+            cap: "正确动作 ②：用 ReStart（强制销毁重建）而非 Start，保证控制进程同步换代，无陈旧代号残留。"
+          },
+          {
+            label: "3. 一次恢复 200",
+            cards: [
+              { t: "etcd", cls: "ok", b: "租约与心跳完全同步（inc=102）" },
+              { t: "Prefill 引擎", cls: "ok", b: "0 STALE_INCARNATION，LinkCluster 正常建链" },
+              { t: "Router /readyz", cls: "ok", b: "schedulable_prefill 全部就绪，/readyz = 200！" }
+            ],
+            cap: "一次恢复，且 Decode 引擎零重启、零额外编译耗时。"
+          }
+        ]
+      };
+
+      let dlMode = "bug";
+      let dlIdx = 0;
+      const elDlCards = document.getElementById("dl-cards");
+      const elDlDots = document.getElementById("dl-dots");
+      const elDlCap = document.getElementById("dl-caption");
+      const btnDlBug = document.getElementById("dl-mode-bug");
+      const btnDlOk = document.getElementById("dl-mode-ok");
+      const btnDlNext = document.getElementById("dl-next");
+
+      function renderDl() {
+        const steps = DL_STEPS[dlMode];
+        const s = steps[dlIdx];
+        btnDlBug.className = "demo-btn" + (dlMode === "bug" ? " danger-active" : "");
+        btnDlOk.className = "demo-btn" + (dlMode === "ok" ? " ok-active" : "");
+        btnDlNext.disabled = dlIdx >= steps.length - 1;
+
+        elDlCards.innerHTML = s.cards.map((c) => (
+          `<div class="dl-card ${c.cls}">` +
+          `<div class="dl-title">${c.t}</div>` +
+          `<div class="dl-body">${c.b}</div>` +
+          `</div>`
+        )).join("");
+
+        elDlDots.innerHTML = "";
+        steps.forEach((st, i) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "step-dot" + (i === dlIdx ? " active" : "");
+          b.textContent = st.label;
+          b.addEventListener("click", () => { dlIdx = i; renderDl(); });
+          elDlDots.appendChild(b);
+        });
+        elDlCap.textContent = s.cap;
+      }
+
+      btnDlBug.addEventListener("click", () => { dlMode = "bug"; dlIdx = 0; renderDl(); });
+      btnDlOk.addEventListener("click", () => { dlMode = "ok"; dlIdx = 0; renderDl(); });
+      btnDlNext.addEventListener("click", () => {
+        if (dlIdx < DL_STEPS[dlMode].length - 1) { dlIdx++; renderDl(); }
+      });
+      renderDl();
+    })();
+  </script>
+</body>
+</html>
