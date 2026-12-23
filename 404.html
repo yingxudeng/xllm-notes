@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="页面未找到 — 返回 xLLM Notes 工程知识库首页或按 Ctrl+K / Cmd+K 全文检索。">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="404 · 页面未找到 · xLLM Notes">
+  <meta property="og:description" content="返回 xLLM Notes 工程知识库首页或全文检索笔记与工具。">
+  <link rel="icon" type="image/svg+xml" href="/xllm-notes/assets/favicon.svg">
+  <title>404 · 页面未找到 · xLLM Notes</title>
+  <link rel="stylesheet" href="/xllm-notes/assets/theme.css">
+  <style>
+    .notfound-wrap {
+      max-width: 620px;
+      margin: 72px auto 0;
+      padding: 32px 28px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      background: var(--surface);
+      box-shadow: var(--shadow-sm);
+    }
+    .notfound-code {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--terra);
+      letter-spacing: 0.08em;
+    }
+    .notfound-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 22px;
+    }
+    .nf-btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 8px 15px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line-strong);
+      background: var(--bg);
+      color: var(--ink);
+      font-size: 13.5px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .nf-btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .nf-btn:hover { text-decoration: none; border-color: var(--accent); }
+  </style>
+</head>
+<body class="home">
+  <div class="topbar">
+    <div class="topbar-inner">
+      <span class="brand"><a href="/xllm-notes/">xLLM Notes</a></span>
+      <span class="crumb">/ 404</span>
+    </div>
+  </div>
+  <div class="page">
+    <div class="notfound-wrap">
+      <div class="notfound-code">HTTP 404 · NOT FOUND</div>
+      <h1 style="margin:10px 0 12px;font-size:28px;">这个页面已移动或不存在</h1>
+      <p style="margin:0;color:var(--muted);">
+        你可以直接回到首页，按 <code>⌘K</code> / <code>Ctrl+K</code> 全站检索关键词，或者打开常用工具页。
+      </p>
+      <div class="notfound-actions">
+        <a class="nf-btn primary" href="/xllm-notes/">返回首页</a>
+        <a class="nf-btn" href="/xllm-notes/tools/roofline-memory-calc/">显存 &amp; Roofline 估算器</a>
+        <a class="nf-btn" href="/xllm-notes/tools/ascend-910a3-cheatsheet/">A3 / CANN 9 排障速查卡</a>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

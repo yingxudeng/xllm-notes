@@ -66,13 +66,37 @@ def build_atom(cards: list[dict[str, str]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def build_sitemap(cards: list[dict[str, str]]) -> str:
+    latest = cards[0]["date"] if cards else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    lines = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+        "  <url>",
+        f"    <loc>{SITE_URL}/</loc>",
+        f"    <lastmod>{latest}</lastmod>",
+        "    <priority>1.0</priority>",
+        "  </url>",
+    ]
+    for c in cards:
+        url = f"{SITE_URL}/{c['href'].lstrip('./')}"
+        lines.extend([
+            "  <url>",
+            f"    <loc>{escape(url)}</loc>",
+            f"    <lastmod>{c['date']}</lastmod>",
+            "  </url>",
+        ])
+    lines.append("</urlset>")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     index_path = ROOT / "index.html"
     feed_path = ROOT / "feed.xml"
+    sitemap_path = ROOT / "sitemap.xml"
     cards = parse_cards(index_path.read_text(encoding="utf-8"))
-    atom = build_atom(cards)
-    feed_path.write_text(atom, encoding="utf-8")
-    print(f"Generated {feed_path} with {len(cards)} entries.")
+    feed_path.write_text(build_atom(cards), encoding="utf-8")
+    sitemap_path.write_text(build_sitemap(cards), encoding="utf-8")
+    print(f"Generated {feed_path} and {sitemap_path} with {len(cards)} entries.")
 
 
 if __name__ == "__main__":

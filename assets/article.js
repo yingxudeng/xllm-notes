@@ -23,8 +23,23 @@
     }
   } catch (_) {}
 
-  /* 2. Inject theme toggle button into topbar */
+  /* 2. Inject Cmd+K search trigger & theme toggle button into topbar */
   const topbarInner = document.querySelector(".topbar-inner");
+  const isHome = document.body.classList.contains("home");
+  const siteBase = isHome ? "" : "../../";
+
+  let openCmdK = null;
+  if (topbarInner && !topbarInner.querySelector(".topbar-search-btn")) {
+    const sbtn = document.createElement("button");
+    sbtn.type = "button";
+    sbtn.className = "topbar-search-btn";
+    sbtn.setAttribute("aria-label", "全站全文搜索 (Ctrl+K / Cmd+K)");
+    const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
+    sbtn.innerHTML = `<span>全站搜索</span><kbd>${isMac ? "⌘K" : "Ctrl K"}</kbd>`;
+    sbtn.addEventListener("click", () => { if (openCmdK) openCmdK(); });
+    topbarInner.appendChild(sbtn);
+  }
+
   if (topbarInner && !topbarInner.querySelector(".theme-toggle")) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -410,5 +425,204 @@
     }
     if (last < src.length) out += escHtml(src.slice(last));
     codeEl.innerHTML = out;
+  });
+
+  /* 12. Automatic Reading-Time Badge for Articles */
+  const metaEl = document.querySelector("header .meta");
+  if (mainEl && metaEl && !metaEl.querySelector(".read-time-tag")) {
+    const rawText = (mainEl.textContent || "").replace(/\s+/g, " ");
+    const cjkChars = (rawText.match(/[\u4e00-\u9fff]/g) || []).length;
+    const latinWords = (rawText.replace(/[\u4e00-\u9fff]/g, " ").match(/[A-Za-z0-9_]+/g) || []).length;
+    const mins = Math.max(2, Math.round(cjkChars / 360 + latinWords / 220));
+    const tag = document.createElement("span");
+    tag.className = "tag read-time-tag";
+    tag.textContent = `约 ${mins} 分钟阅读`;
+    metaEl.appendChild(tag);
+  }
+
+  /* 13. Offline Zero-Dependency Cmd+K / Ctrl+K Full-Text Search */
+  let cmdkOverlay = null;
+  let cmdkInput = null;
+  let cmdkList = null;
+  let cmdkCount = null;
+  let cmdkLoaded = false;
+  let cmdkLoading = false;
+  let cmdkActive = 0;
+
+  const ensureSearchIndex = (cb) => {
+    if (window.__XLLM_SEARCH_INDEX__) {
+      cmdkLoaded = true;
+      cb();
+      return;
+    }
+    if (cmdkLoading) return;
+    cmdkLoading = true;
+    const sc = document.createElement("script");
+    sc.src = `${siteBase}assets/search-index.js`;
+    sc.onload = () => { cmdkLoaded = true; cmdkLoading = false; cb(); };
+    sc.onerror = () => { cmdkLoading = false; if (cmdkList) cmdkList.innerHTML = '<div class="cmdk-empty">未找到离线检索索引 assets/search-index.js</div>'; };
+    document.head.appendChild(sc);
+  };
+
+  const highlightTerms = (text, terms) => {
+    let safe = escHtml(text);
+    terms.forEach((t) => {
+      if (!t) return;
+      const re = new RegExp("(" + t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")", "ig");
+      safe = safe.replace(re, "<mark>$1</mark>");
+    });
+    return safe;
+  };
+
+  const renderCmdKResults = () => {
+    if (!cmdkList) return;
+    const idx = window.__XLLM_SEARCH_INDEX__ || [];
+    const q = (cmdkInput.value || "").trim().toLowerCase();
+    const terms = q.split(/\s+/).filter(Boolean);
+    const hits = [];
+
+    const GROUP_LABEL = { notes: "知识沉淀", reports: "设计报告", tools: "实用工具" };
+
+    if (terms.length === 0) {
+      idx.forEach((doc) => {
+        hits.push({
+          href: `${siteBase}${doc.u}`,
+          title: doc.p,
+          page: GROUP_LABEL[doc.g] || doc.g,
+          snip: doc.d,
+          score: 1
+        });
+      });
+    } else {
+      idx.forEach((doc) => {
+        const docText = `${doc.p} ${doc.d} ${doc.k}`.toLowerCase();
+        if (terms.every((t) => docText.includes(t))) {
+          let score = 10;
+          terms.forEach((t) => { if (doc.p.toLowerCase().includes(t)) score += 6; });
+          hits.push({
+            href: `${siteBase}${doc.u}`,
+            title: doc.p,
+            page: GROUP_LABEL[doc.g] || doc.g,
+            snip: doc.d,
+            score
+          });
+        }
+        (doc.s || []).forEach((sec) => {
+          const secHay = `${doc.p} ${sec.h} ${sec.t} ${doc.k}`.toLowerCase();
+          if (terms.every((t) => secHay.includes(t))) {
+            let score = 4;
+            terms.forEach((t) => {
+              if (sec.h.toLowerCase().includes(t)) score += 5;
+              if (sec.t.toLowerCase().includes(t)) score += 2;
+            });
+            const anchor = sec.id ? `#${sec.id}` : "";
+            hits.push({
+              href: `${siteBase}${doc.u}${anchor}`,
+              title: sec.h,
+              page: doc.p,
+              snip: sec.t || doc.d,
+              score
+            });
+          }
+        });
+      });
+      hits.sort((a, b) => b.score - a.score);
+    }
+
+    const shown = hits.slice(0, 18);
+    cmdkActive = 0;
+    if (cmdkCount) cmdkCount.textContent = terms.length ? `匹配 ${hits.length} 条（显示前 ${shown.length} 条）` : `全站 ${idx.length} 篇条目`;
+
+    if (shown.length === 0) {
+      cmdkList.innerHTML = '<div class="cmdk-empty">未找到匹配章节或关键词（可尝试 507028、L2、Bitmask、PeerNorm、CTest、credit）</div>';
+      return;
+    }
+
+    cmdkList.innerHTML = shown.map((h, i) => (
+      `<a class="cmdk-item${i === 0 ? " active" : ""}" href="${escHtml(h.href)}" data-ci="${i}">` +
+      `<div class="cmdk-item-top">` +
+      `<span class="cmdk-item-title">${highlightTerms(h.title, terms)}</span>` +
+      `<span class="cmdk-item-page">${escHtml(h.page)}</span>` +
+      `</div>` +
+      `<div class="cmdk-item-snip">${highlightTerms(h.snip, terms)}</div>` +
+      `</a>`
+    )).join("");
+
+    cmdkList.querySelectorAll(".cmdk-item").forEach((el) => {
+      el.addEventListener("mouseenter", () => {
+        cmdkActive = Number(el.dataset.ci);
+        syncCmdKActive();
+      });
+      el.addEventListener("click", () => { if (cmdkOverlay) cmdkOverlay.hidden = true; });
+    });
+  };
+
+  const syncCmdKActive = () => {
+    if (!cmdkList) return;
+    const items = Array.from(cmdkList.querySelectorAll(".cmdk-item"));
+    items.forEach((el, i) => {
+      const on = i === cmdkActive;
+      el.classList.toggle("active", on);
+      if (on) el.scrollIntoView({ block: "nearest" });
+    });
+  };
+
+  openCmdK = () => {
+    if (!cmdkOverlay) {
+      cmdkOverlay = document.createElement("div");
+      cmdkOverlay.className = "cmdk-overlay";
+      cmdkOverlay.innerHTML =
+        '<div class="cmdk-box" role="dialog" aria-modal="true" aria-label="全站全文搜索">' +
+        '  <div class="cmdk-head">' +
+        '    <input type="search" class="cmdk-input" placeholder="全文检索章节、错误码、函数名（如 507028、Select、PeerNorm、credit）...">' +
+        '    <button type="button" class="cmdk-esc">Esc</button>' +
+        '  </div>' +
+        '  <div class="cmdk-list"></div>' +
+        '  <div class="cmdk-foot"><span class="cmdk-count">加载索引中...</span><span>↑↓ 选择 · Enter 直达</span></div>' +
+        '</div>';
+      cmdkInput = cmdkOverlay.querySelector(".cmdk-input");
+      cmdkList = cmdkOverlay.querySelector(".cmdk-list");
+      cmdkCount = cmdkOverlay.querySelector(".cmdk-count");
+
+      cmdkOverlay.addEventListener("click", (e) => {
+        if (e.target === cmdkOverlay) cmdkOverlay.hidden = true;
+      });
+      cmdkOverlay.querySelector(".cmdk-esc").addEventListener("click", () => {
+        cmdkOverlay.hidden = true;
+      });
+      cmdkInput.addEventListener("input", renderCmdKResults);
+      cmdkInput.addEventListener("keydown", (e) => {
+        const items = cmdkList ? Array.from(cmdkList.querySelectorAll(".cmdk-item")) : [];
+        if (e.key === "ArrowDown" && items.length) {
+          e.preventDefault();
+          cmdkActive = (cmdkActive + 1) % items.length;
+          syncCmdKActive();
+        } else if (e.key === "ArrowUp" && items.length) {
+          e.preventDefault();
+          cmdkActive = (cmdkActive - 1 + items.length) % items.length;
+          syncCmdKActive();
+        } else if (e.key === "Enter" && items[cmdkActive]) {
+          e.preventDefault();
+          items[cmdkActive].click();
+          window.location.href = items[cmdkActive].getAttribute("href");
+        } else if (e.key === "Escape") {
+          cmdkOverlay.hidden = true;
+        }
+      });
+      document.body.appendChild(cmdkOverlay);
+    }
+    cmdkOverlay.hidden = false;
+    cmdkInput.focus();
+    cmdkInput.select();
+    ensureSearchIndex(renderCmdKResults);
+  };
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (openCmdK) openCmdK();
+    } else if (e.key === "Escape" && cmdkOverlay && !cmdkOverlay.hidden) {
+      cmdkOverlay.hidden = true;
+    }
   });
 })();

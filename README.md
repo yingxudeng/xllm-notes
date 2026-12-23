@@ -6,16 +6,21 @@
 
 ```
 xllm-notes/
-├── index.html                     # 首页：关键词搜索 + 分区筛选 + 条目卡片
+├── index.html                     # 首页：关键词筛选 + 专题阅读路径 + 条目卡片
+├── 404.html                       # 暖白风格自定义 404 页
 ├── feed.xml                       # Atom RSS 订阅源（由 scripts/gen_feed.py 生成）
+├── sitemap.xml                    # 搜索引擎 Sitemap（由 scripts/gen_feed.py 生成）
+├── robots.txt                     # 爬虫与 Sitemap 指引
 ├── README.md                      # 本文件
 ├── assets/
 │   ├── favicon.svg                # 站点 SVG 图标
-│   ├── theme.css                  # 全站暖白书卷风样式（浅/深色切换、代码高亮、术语气泡、系列导航、打印排版）
-│   └── article.js                 # 零依赖交互底座（右侧目录高亮、# 锚点复制、语法高亮、代码复制、Tab、表格筛选、灯箱放大）
+│   ├── theme.css                  # 全站暖白书卷风样式（浅/深色切换、代码高亮、⌘K 检索弹窗、术语气泡、打印排版）
+│   ├── article.js                 # 零依赖交互底座（⌘K 全文检索、阅读时长、语法高亮、右侧目录、# 锚点复制、代码复制、Tab、灯箱）
+│   └── search-index.js            # 离线全文检索索引（由 scripts/gen_search_index.py 生成，file:// 下零 CORS 报错）
 ├── scripts/
-│   ├── check_site.py              # 全站质量/脱敏/断链/JS/RSS 自动化审计（同步接入 GitHub Actions CI）
-│   ├── gen_feed.py                # 从 index.html 自动生成 feed.xml
+│   ├── check_site.py              # 全站质量/脱敏/断链/JS/RSS/Sitemap/索引自动化审计（同步接入 GitHub Actions CI）
+│   ├── gen_feed.py                # 从 index.html 自动生成 feed.xml 与 sitemap.xml
+│   ├── gen_search_index.py        # 从全站正文提取章节与摘要生成 assets/search-index.js
 │   └── pack_standalone.py         # 将任意单篇打包成 100% 自包含单文件 HTML
 ├── .github/workflows/
 │   └── ci.yml                     # 每次 push / PR 自动执行 scripts/check_site.py 门禁
@@ -54,10 +59,10 @@ cp _template/report.html notes/$slug/index.html
 # 编辑标题、面包屑、正文与本页交互演示（组件用法见 _template/STYLE_GUIDE.md）
 ```
 
-然后在 `index.html` 对应分区补一张 card 并更新顶部计数，最后跑一遍 RSS 生成与全站审计即可：
+然后在 `index.html` 对应分区补一张 card 并更新顶部计数，最后跑一遍生成器与全站审计即可：
 
 ```bash
-python3 scripts/gen_feed.py && python3 scripts/check_site.py
+python3 scripts/gen_feed.py && python3 scripts/gen_search_index.py && python3 scripts/check_site.py
 ```
 
 ## 打包单文件（离线发给别人）

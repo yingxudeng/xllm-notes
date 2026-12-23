@@ -29,6 +29,12 @@ FORBIDDEN_PATTERNS = [
     "github.com/xLLM-AI/xllm/pull",
     "OxygenLLM",
     "dongdong",
+    "JDOS",
+    "jagile",
+    "行云",
+    "九数",
+    "9n_",
+    "11.87.",
     "不发布或推送",
     "保留在 knowledge",
     "你可以这样向",
@@ -157,6 +163,10 @@ def check_html_and_links() -> tuple[list[str], list[tuple[str, str]]]:
         path_part, _, frag = ref.partition("#")
         if not path_part:
             target = src_file.resolve()
+        elif path_part.startswith("/xllm-notes/"):
+            target = (ROOT / path_part[len("/xllm-notes/"):]).resolve()
+            if target.is_dir():
+                target = (target / "index.html").resolve()
         else:
             target = (src_file.parent / path_part).resolve()
             if target.is_dir():
@@ -179,6 +189,13 @@ def check_js(js_blocks: list[tuple[str, str]]) -> list[str]:
     res = subprocess.run(["node", "--check", str(ROOT / "assets/article.js")], capture_output=True, text=True)
     if res.returncode != 0:
         errors.append(f"assets/article.js syntax error: {res.stderr.strip()}")
+    search_idx = ROOT / "assets/search-index.js"
+    if not search_idx.exists():
+        errors.append("Missing assets/search-index.js (run python3 scripts/gen_search_index.py)")
+    else:
+        res_idx = subprocess.run(["node", "--check", str(search_idx)], capture_output=True, text=True)
+        if res_idx.returncode != 0:
+            errors.append(f"assets/search-index.js syntax error: {res_idx.stderr.strip()}")
     with tempfile.TemporaryDirectory() as td:
         for idx, (rel, code) in enumerate(js_blocks):
             tf = Path(td) / f"block_{idx}.js"
@@ -202,12 +219,32 @@ def check_feed() -> list[str]:
     except ET.ParseError as exc:
         return [f"Invalid feed.xml XML: {exc}"]
 
-    # Verify index.html card count matches feed.xml entry count
+    # Verify index.html card count matches feed.xml, sitemap.xml, and search-index.js
     index_text = (ROOT / "index.html").read_text()
     card_count = len(re.findall(r'<a class="card" href="', index_text))
     if len(entries) != card_count:
         errors.append(f"feed.xml has {len(entries)} entries but index.html has {card_count} cards (run python3 scripts/gen_feed.py)")
-    print(f"  RSS: feed.xml valid Atom XML ({len(entries)} entries matching index.html).")
+
+    sitemap_path = ROOT / "sitemap.xml"
+    if not sitemap_path.exists():
+        errors.append("Missing sitemap.xml (run python3 scripts/gen_feed.py)")
+    else:
+        try:
+            sm = ET.fromstring(sitemap_path.read_text())
+            urls = sm.findall("{http://www.sitemaps.org/schemas/sitemap/0.9}url")
+            if len(urls) != card_count + 1:
+                errors.append(f"sitemap.xml has {len(urls)} urls, expected {card_count + 1}")
+        except ET.ParseError as exc:
+            errors.append(f"Invalid sitemap.xml XML: {exc}")
+
+    search_idx = ROOT / "assets/search-index.js"
+    if search_idx.exists():
+        txt = search_idx.read_text()
+        indexed_pages = len(re.findall(r'\{"u":"', txt))
+        if indexed_pages != card_count:
+            errors.append(f"assets/search-index.js has {indexed_pages} pages, expected {card_count} (run python3 scripts/gen_search_index.py)")
+
+    print(f"  RSS & Discovery: feed.xml ({len(entries)}), sitemap.xml ({card_count + 1}), search-index.js ({card_count}) synced with index.html.")
     return errors
 
 
