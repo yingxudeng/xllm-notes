@@ -283,17 +283,17 @@
         <span class="tag accent">Cheatsheet</span>
         <span class="tag">Ascend 910 A3</span>
         <span class="tag">CANN 9.0 / 9.1</span>
-        <span class="tag">14 条实测记录</span>
+        <span class="tag">15 条实测/硬件记录</span>
         <span class="tag">2026-12-19</span>
       </div>
     </header>
 
     <!-- Hardware Baseline Strip -->
     <div class="hw-strip" aria-label="Ascend 910 A3 单 Die 硬件速查">
-      <div class="hw-cell"><div class="hw-k">有效 HBM 带宽</div><div class="hw-v">~1.46 TB/s</div></div>
-      <div class="hw-cell"><div class="hw-k">BF16 Cube</div><div class="hw-v">376 TFLOPS</div></div>
-      <div class="hw-cell"><div class="hw-k">HBM 容量</div><div class="hw-v">64 GiB</div></div>
-      <div class="hw-cell"><div class="hw-k">L2 Cache</div><div class="hw-v">192 MiB</div></div>
+      <div class="hw-cell"><div class="hw-k">HBM 有效 / 峰值</div><div class="hw-v">1.46 / 1.60 TB/s</div></div>
+      <div class="hw-cell"><div class="hw-k">FP16 Cube (752/626)</div><div class="hw-v">376 / 313 TF</div></div>
+      <div class="hw-cell"><div class="hw-k">HBM / L2 Cache</div><div class="hw-v">64 GB / 192 MiB</div></div>
+      <div class="hw-cell"><div class="hw-k">灵衢模组双向带宽</div><div class="hw-v">784 GB/s (7平面)</div></div>
       <div class="hw-cell"><div class="hw-k">核心拓扑</div><div class="hw-v">24 AIC + 48 AIV</div></div>
       <div class="hw-cell"><div class="hw-k">AIV I-Cache 线</div><div class="hw-v">.text &lt;= 16 KiB</div></div>
     </div>
@@ -308,15 +308,15 @@
         aria-label="搜索排障条目"
       >
       <div class="filter-bar" style="margin:0;">
-        <button type="button" class="filter-pill active" data-cat="all">全部 (14)</button>
+        <button type="button" class="filter-pill active" data-cat="all">全部 (15)</button>
         <button type="button" class="filter-pill" data-cat="errcode">驱动错误码 (5)</button>
         <button type="button" class="filter-pill" data-cat="silent">静默死锁与精度 (5)</button>
-        <button type="button" class="filter-pill" data-cat="perf">缓存与性能退化 (4)</button>
+        <button type="button" class="filter-pill" data-cat="perf">缓存、拓扑与降频 (5)</button>
       </div>
     </div>
 
     <div class="cheat-meta-row">
-      <span id="cheat-count">显示 14 / 14 条</span>
+      <span id="cheat-count">显示 15 / 15 条</span>
       <span>快捷键：/ 聚焦搜索 · Esc 清空</span>
     </div>
 
@@ -552,6 +552,22 @@ llvm-size -A kernel_mix_aiv.o | grep -E "section|\.text"
         <div class="cheat-foot">
           <div class="cheat-tags"><span class="cheat-tag">graph_capture</span><span class="cheat-tag">Triton</span><span class="cheat-tag">Eager</span></div>
           <a href="../../notes/ascend-910a3-kernel-pitfalls/#numeric">详看门控 →</a>
+        </div>
+      </article>
+
+      <!-- 15. 626T SKU / Thermal & Topology mismatch -->
+      <article class="cheat-card" data-cat="perf">
+        <div class="cheat-head">
+          <h3 class="cheat-title">同代码跨机慢 10–17%：<code>626T</code> SKU 混部、风冷降频或跨模组配对</h3>
+          <span class="sev-pill perf">硬件 SKU / 拓扑</span>
+        </div>
+        <div class="cheat-kv">
+          <p><strong>触发条件：</strong>① 混用到 <code>626T</code> 版（单 Die <code>313 TF</code>，较 <code>752T</code> 低 16.8%）；② 单风扇失效环温降 5°C 或 <code>16.2 kW</code> 机柜风量不足触发降频；③ TP2 拆跨双 Die 模组（未按偶奇 <code>2k / 2k+1</code> 绑定）或 2DPC 内存降频至 <code>4800 MT/s</code>。</p>
+          <p><strong>立刻修复：</strong>压测前查 <code>npu-smi</code> 频率/温度/功耗与 iBMC 风扇告警，确认 TP2/TP4 按偶奇同模组亲和绑定，并用 Roofline 估算器核对实际 SKU 算力。</p>
+        </div>
+        <div class="cheat-foot">
+          <div class="cheat-tags"><span class="cheat-tag">626T/752T</span><span class="cheat-tag">LAAC</span><span class="cheat-tag">偶奇配对</span></div>
+          <a href="../../notes/atlas-800t-a3-supernode-architecture/">看拓扑图鉴 →</a>
         </div>
       </article>
     </div>

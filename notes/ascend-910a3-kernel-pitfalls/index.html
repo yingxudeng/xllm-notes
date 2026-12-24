@@ -300,32 +300,32 @@
       <section id="baseline">
         <h2>1. 硬件参数与适用范围</h2>
         <p>
-          下面所有现象都来自 Ascend 910_9382 A3 单卡/多卡真机，配套 CANN <code>9.0.0</code> 与 <code>9.1.0</code>（文中所引短哈希如 <code>54994d904</code> 为调优实验分支记录）。如果换到下一代芯片或 CANN 大版本，部分错误码和缓存阈值可能会变，但“热 L2 骗局”、“单卡测不出跨卡重叠冲突”、“随机正态单测盖不住强相关溢出”这几类排障规律基本通用。如果线上急查错误码或算单卡显存 / L2 交叉点，可直接开配套的 <a href="../../tools/ascend-910a3-cheatsheet/">A3 / CANN 9 一页排障速查卡</a> 或 <a href="../../tools/roofline-memory-calc/">混合模型显存与 Roofline 估算器</a>。
+          下面所有现象都来自 Atlas 800T A3（Ascend 910_9382 A3 双 Die 模组）单卡/多卡真机，配套 CANN <code>9.0.0</code> 与 <code>9.1.0</code>（文中所引短哈希如 <code>54994d904</code> 为调优实验分支记录）。关于整机双抽屉 16-Die 拓扑、7 平面灵衢总线与 4×鲲鹏 920 非对称 NUMA 布局，见配套图鉴 <a href="../atlas-800t-a3-supernode-architecture/">Atlas 800T A3 超节点硬件架构</a>；线上急查错误码或算单卡显存 / L2 交叉点，可直接开 <a href="../../tools/ascend-910a3-cheatsheet/">A3 / CANN 9 排障速查卡</a> 或 <a href="../../tools/roofline-memory-calc/">显存与 Roofline 估算器</a>。
         </p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>单 Die 物理项</th>
-                <th>实测参考值</th>
+                <th>单 Die 物理项（双 Die 模组 = 2×）</th>
+                <th>官方峰值 / 实测参考值</th>
                 <th>写核时直接受它约束的地方</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td>有效 HBM 带宽</td>
-                <td>约 <code>1.46 TB/s</code>（单核组可达 <code>1.38–1.45 TB/s</code>）</td>
+                <td>HBM 容量与带宽</td>
+                <td><code>64 GB</code>；理论峰值 <code>1.60 TB/s</code>，实测有效约 <code>1.46 TB/s</code>（~91%）</td>
                 <td>Decode 几乎全卡在 HBM 带宽，省一次大张量读写比抠几十条指令值钱得多</td>
               </tr>
               <tr>
-                <td>BF16 Cube 算力</td>
-                <td><code>376 TFLOPS</code></td>
-                <td>Prefill 看 Cube 利用率和 AIC/AIV 流水重叠，关注 tile 切分与对齐</td>
+                <td>FP16/BF16 Cube 算力</td>
+                <td><code>376 TFLOPS</code>（752T 满血版）/ <code>313 TFLOPS</code>（626T 版）</td>
+                <td>Prefill 看 Cube 利用率和 AIC/AIV 流水重叠；跨机复现须核对 752T vs 626T SKU</td>
               </tr>
               <tr>
-                <td>HBM / L2 Cache</td>
-                <td><code>64 GiB</code> HBM / <code>192 MiB</code> L2</td>
-                <td>超过 192 MiB 的流式状态访问不绕过 L2 会把后续层权重顶出去</td>
+                <td>片上 L2 Cache / 互联总线</td>
+                <td><code>192 MiB</code> L2；灵衢 1.0 模组间双向 <code>784 GB/s</code>（RoCE 参数面 <code>400G</code>）</td>
+                <td>超过 192 MiB 流式状态不绕过 L2 会顶掉权重；跨模组/跨机通信优先走灵衢平面</td>
               </tr>
               <tr>
                 <td>核拓扑 / <span class="term" data-tip="AI Vector Core：负责逐元素、归约、激活与数据重排的向量核">AIV</span> I-Cache</td>

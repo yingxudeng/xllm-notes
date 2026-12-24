@@ -137,7 +137,7 @@
           <li><strong>Decode 节点：</strong>运行 Decode Engine（负责自回归生成）+ <code>Router</code> 接入进程（承接外部推理流量、做租户排队流控、按持有信用向 Prefill/Decode 派发请求）。</li>
         </ul>
         <div class="callout">
-          <strong>运维铁律（引擎与控制面解耦）：</strong>只改 Router / Coordinator 调度或流控参数时，<strong>绝不要触发全容器滚动重启</strong>——重建引擎意味着白白烧掉 10–12 分钟静态算子重编与服务抖动；应只平滑热重启控制面进程（Engine 零重启）。
+          <strong>运维与拓扑双铁律：</strong>① <strong>引擎与控制面解耦：</strong>只改 Router / Coordinator 调度或流控参数时，绝不要触发全容器滚动重启（重建引擎会烧掉 10–12 分钟静态算子重编），应平滑热重启控制进程。② <strong>超节点域亲和配对：</strong>在 Atlas 800T A3 这类超节点集群上，灵衢总线跨机带宽高达双向 <code>784 GB/s</code>，而 RoCE 参数面仅 <code>400 Gbps</code>（差近 <code>7.8×</code>），Prefill 与 Decode 实例分组应尽量配对在同一超节点域内避免 KV Transfer 退化（详见 <a href="../atlas-800t-a3-supernode-architecture/">Atlas 800T A3 硬件拓扑图鉴</a>）。
         </div>
       </section>
 

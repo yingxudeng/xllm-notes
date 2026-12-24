@@ -8,6 +8,20 @@
   <updated>2026-12-24T00:00:00Z</updated>
   <author><name>Yingxu Deng</name></author>
   <entry>
+    <title>LLM 混合模型显存与 Roofline 估算器</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/tools/roofline-memory-calc/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/tools/roofline-memory-calc/</id>
+    <updated>2026-12-24T00:00:00Z</updated>
+    <summary>支持 Qwen3.5-27B / 35B-A3B / Dense-32B 与自定义模型、Ascend 910 A3 (752T / 626T) / H100 / H20 / B200；区分 BF16 / W8A8 / W4A16 算力上限、MTP 几何接受率、MoE 专家并集与灵衢/RoCE PD KV 传输对比。</summary>
+  </entry>
+  <entry>
+    <title>Ascend 910 A3 / CANN 9 排障速查卡</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/tools/ascend-910a3-cheatsheet/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/tools/ascend-910a3-cheatsheet/</id>
+    <updated>2026-12-24T00:00:00Z</updated>
+    <summary>一页直查 15 条真机高频故障（507028、507035、507018、FIXP、EZ1001、aclrtNotify 1-bit 死锁、192 MiB L2、16 KiB I-Cache 及 626T/风冷/跨模组 TP2 失配），按 / 秒搜，附可持久化 6 项上线前自检清单。</summary>
+  </entry>
+  <entry>
     <title>Decode 采样与跨卡通信极限优化：Top-64 证书与无锁 PeerNorm</title>
     <link href="https://yingxudeng.github.io/xllm-notes/notes/top-p-certificate-and-peernorm/" rel="alternate" type="text/html"/>
     <id>https://yingxudeng.github.io/xllm-notes/notes/top-p-certificate-and-peernorm/</id>
@@ -29,25 +43,18 @@
     <summary>CTest GROUPED 分组（2,886 → 940）、NPU_EXCLUSIVE 替代 RUN_SERIAL、SHARDS+LPT 调度、SHA-256 内容指纹缓存、HBM 预算多 worker pytest 与 PR 防膨胀门禁，附并行调度器甘特图模拟。</summary>
   </entry>
   <entry>
+    <title>Atlas 800T A3 超节点硬件拓扑与大模型推理优化图鉴</title>
+    <link href="https://yingxudeng.github.io/xllm-notes/notes/atlas-800t-a3-supernode-architecture/" rel="alternate" type="text/html"/>
+    <id>https://yingxudeng.github.io/xllm-notes/notes/atlas-800t-a3-supernode-architecture/</id>
+    <updated>2026-12-24T00:00:00Z</updated>
+    <summary>对照华为官方白皮书 v07 拆解双抽屉 16-Die 映射、7 平面 784 GB/s 灵衢总线 vs 400G RoCE（7.84× 差距）、4×鲲鹏 920 非对称 PCIe/NVMe 亲和及 752T/626T SKU，附交互整机拓扑浏览器与带宽对比器。</summary>
+  </entry>
+  <entry>
     <title>MTP3 + XGrammar 零开销约束解码</title>
     <link href="https://yingxudeng.github.io/xllm-notes/notes/mtp3-xgrammar-constrained-decoding/" rel="alternate" type="text/html"/>
     <id>https://yingxudeng.github.io/xllm-notes/notes/mtp3-xgrammar-constrained-decoding/</id>
     <updated>2026-12-23T00:00:00Z</updated>
     <summary>TP4 分片核内单条 Select 直吃 LSB-first int32 bitmask 消灭全词表 AllGather、零 Fork 回滚 + 延迟异步构图 100% 藏进 Target Validate 背后，附双轨时间轴与 bitmask 交互演示（额外开销 0–1.2%）。</summary>
-  </entry>
-  <entry>
-    <title>LLM 混合模型显存与 Roofline 估算器</title>
-    <link href="https://yingxudeng.github.io/xllm-notes/tools/roofline-memory-calc/" rel="alternate" type="text/html"/>
-    <id>https://yingxudeng.github.io/xllm-notes/tools/roofline-memory-calc/</id>
-    <updated>2026-12-19T00:00:00Z</updated>
-    <summary>支持 Qwen3.5-27B / 35B-A3B / Dense-32B 与自定义模型、Ascend 910 A3 / H100 / H20 / B200；区分 BF16 / W8A8 / W4A16 算力上限、MTP 几何接受率与 MoE 专家并集，实时计算 HBM、L2 拐点与动态 Roofline 曲线。</summary>
-  </entry>
-  <entry>
-    <title>Ascend 910 A3 / CANN 9 排障速查卡</title>
-    <link href="https://yingxudeng.github.io/xllm-notes/tools/ascend-910a3-cheatsheet/" rel="alternate" type="text/html"/>
-    <id>https://yingxudeng.github.io/xllm-notes/tools/ascend-910a3-cheatsheet/</id>
-    <updated>2026-12-19T00:00:00Z</updated>
-    <summary>一页直查 14 条真机高频故障（507028、507035、507018、FIXP、EZ1001、aclrtNotify 1-bit 死锁、192 MiB L2 与 16 KiB I-Cache），按 / 秒搜，附可持久化 6 项上线前自检清单。</summary>
   </entry>
   <entry>
     <title>Ascend 910 A3 算子调优踩坑与证伪笔记</title>

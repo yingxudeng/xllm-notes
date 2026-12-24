@@ -423,7 +423,8 @@
             <span class="field-val" id="val-ridge">Ridge 258 F/B</span>
           </label>
           <select id="sel-chip" class="calc-select">
-            <option value="ascend-910a3" selected>Ascend 910 A3 单 Die（64 GiB · 1.46 TB/s · 192 MiB L2）</option>
+            <option value="ascend-910a3" selected>Ascend 910 A3 满血 752T 单 Die（64 GiB · 1.46/1.60 TB/s · 376 TF）</option>
+            <option value="ascend-910a3-626t">Ascend 910 A3 626T 版 单 Die（64 GiB · 1.46/1.60 TB/s · 313 TF）</option>
             <option value="h100-sxm">NVIDIA H100 SXM5（80 GiB · 2.85 TB/s 有效 · 50 MiB L2）</option>
             <option value="h20">NVIDIA H20（96 GiB · 3.40 TB/s 有效 · 60 MiB L2）</option>
             <option value="b200">NVIDIA B200（180 GiB · 6.80 TB/s 有效 · 126 MiB L2）</option>
@@ -557,7 +558,10 @@
       </p>
       <ul>
         <li>
-          <strong>带宽与算力峰值按精度区分：</strong>Ascend 910 A3 按真机单 Die 实测有效 HBM 带宽 <code>1.46 TB/s</code> 计算（见 <a href="../../notes/ascend-910a3-kernel-pitfalls/#baseline">A3 硬件基线</a>）；GPU 预设按标称峰值的 ~85% 作为有效流式带宽。权重选择 <code>W8A8</code> 时切换为硬件 INT8/FP8 峰值算力（约 <code>2× BF16</code>）；选择 <code>W4A16</code> 时权重反量化回 BF16 计算，算力上限保持 BF16 峰值（权重字节按 <code>0.55 B/param</code> 计入量化 scale 开销）。
+          <strong>带宽与算力峰值按官方白皮书与精度区分：</strong>Atlas 800T A3 单双 Die 模组官方规格为 <code>128 GB / 2×1600 GB/s</code>（单 Die <code>64 GB / 1.60 TB/s</code> 理论峰值），提供 <strong><code>752T</code>（单 Die <code>376 TF</code>）</strong> 与 <strong><code>626T</code>（单 Die <code>313 TF</code>）</strong> 两档 SKU；此处采用单 Die 真机实测有效 HBM 带宽 <code>1.46 TB/s</code>（约 91% 峰值效率，详见 <a href="../../notes/atlas-800t-a3-supernode-architecture/">Atlas 800T A3 硬件架构图鉴</a>）。GPU 预设按标称峰值的 ~85% 作为有效流式带宽。权重选 <code>W8A8</code> 切为 INT8/FP8 峰值算力（约 <code>2× BF16</code>）；选 <code>W4A16</code> 反量化回 BF16 计算，保持 BF16 算力上限。
+        </li>
+        <li>
+          <strong>超节点互联通信对比（PD KV Transfer 参考）：</strong>下表额外给出单条上下文 <code>S</code> 的全层 KV 在 <strong>灵衢 1.0 超节点域（单模组双向 <code>784 GB/s</code> / 单向 <code>392 GB/s</code>）</strong> 与 <strong>RoCE 参数面（单模组 <code>400 Gbps</code> / 单向 <code>50 GB/s</code>）</strong> 下的纯带宽传输下界对照（近 <code>7.8×</code> 差距），便于直观评估 PD 分离是否必须同超节点亲和部署。
         </li>
         <li>
           <strong>未计入跨卡通信、核发射与非融合中间写回：</strong>理论下界假设单步只读一次激活权重（已扣除仅查表的 <code>embed_tokens</code>）、读一次 KV、读写一次 GDN State，计算量包含 GEMM、Full-Attention 与 GDN 递推 FLOPs，不含 TP AllReduce / HCCS 同步、FFTS+ 发射税与中间张量落盘。真机端到端 Decode 往往在理论地板的 <code>1.25×–1.8×</code> 区间；超过 <code>2.0×</code> 通常意味着存在非融合大张量搬运、L2 脏驱逐或跨卡同步空泡。
@@ -666,13 +670,22 @@
 
       const CHIPS = {
         "ascend-910a3": {
-          name: "Ascend 910 A3",
+          name: "Ascend 910 A3 (752T)",
           hbmGiB: 64,
           bwTBps: 1.46,
           tflopsBF16: 376,
           tflopsW8: 752,
           l2MiB: 192,
-          note: "单 Die：64 GiB HBM · 实测有效 1.46 TB/s · 376 TF BF16 / 752 TOPS INT8 · 192 MiB L2 · 24 AIC + 48 AIV"
+          note: "单 Die（752T 满血双 Die 模组之一）：64 GB HBM · 峰值 1.60 / 有效 1.46 TB/s · 376 TF BF16 / 752 TOPS INT8 · 192 MiB L2 · 灵衢双向 784 GB/s (模组)"
+        },
+        "ascend-910a3-626t": {
+          name: "Ascend 910 A3 (626T)",
+          hbmGiB: 64,
+          bwTBps: 1.46,
+          tflopsBF16: 313,
+          tflopsW8: 626,
+          l2MiB: 192,
+          note: "单 Die（626T 机型双 Die 模组之一，15.4 kW）：64 GB HBM · 峰值 1.60 / 有效 1.46 TB/s · 313 TF BF16 / 626 TOPS INT8 · 192 MiB L2（算力较 752T 低 16.8%）"
         },
         "h100-sxm": {
           name: "H100 SXM5",
@@ -1053,13 +1066,19 @@
         const kvShare = (stepKvReadBytes / Math.max(1, totalStepHbmBytes)) * 100;
         const linShare = (stepLinearRwBytes / Math.max(1, totalStepHbmBytes)) * 100;
 
+        const oneReqKvTotalBytes = S * m.fullLayers * 2 * m.kvHeads * m.headDim * state.kvBytes + m.linearMiBTotal * MiB;
+        const kvLingquMs = (oneReqKvTotalBytes / (392 * 1e9)) * 1000;
+        const kvRoceMs = (oneReqKvTotalBytes / (50 * 1e9)) * 1000;
+
         $("roof-breakdown").innerHTML = [
           `<div class="bd-row"><span>单步 HBM 总搬运（每卡）</span><strong>${fmtNum(totalTrafficGB, 2)} GB</strong></div>`,
           `<div class="bd-row"><span>单步总计算量（GEMM+Attn+GDN）</span><strong>${fmtNum(totalFlops / 1e12, 3)} TOPs</strong></div>`,
           `<div class="bd-row"><span>权重读占比（激活约 ${fmtNum(stepActiveParamsB, 1)}B）</span><strong>${fmtNum(stepWeightReadBytes / 1e9, 2)} GB (${fmtNum(wShare, 1)}%)</strong></div>`,
           `<div class="bd-row"><span>KV 读 / Linear 读写占比</span><strong>KV ${fmtNum(kvShare, 1)}% · GDN ${fmtNum(linShare, 1)}%</strong></div>`,
           `<div class="bd-row"><span>纯带宽下界 / 纯算力下界</span><strong>${fmtNum(memFloorMs, 2)} ms / ${fmtNum(compFloorMs, 2)} ms</strong></div>`,
-          `<div class="bd-row"><span>理论可达吞吐（单步 T=${T}）</span><strong>${fmtNum((T / roofFloorMs) * 1000, 0)} tok/s（验证速率）</strong></div>`
+          `<div class="bd-row"><span>理论可达吞吐（单步 T=${T}）</span><strong>${fmtNum((T / roofFloorMs) * 1000, 0)} tok/s（验证速率）</strong></div>`,
+          `<div class="bd-row"><span>PD 单条 KV+GDN 跨模组传输（灵衢 392 GB/s）</span><strong>${fmtNum(kvLingquMs, 2)} ms（${fmtNum(oneReqKvTotalBytes / MiB, 1)} MiB）</strong></div>`,
+          `<div class="bd-row"><span>对比：跨超节点 RoCE 400G（50 GB/s）</span><strong>${fmtNum(kvRoceMs, 2)} ms（慢 7.8×）</strong></div>`
         ].join("");
       }
 

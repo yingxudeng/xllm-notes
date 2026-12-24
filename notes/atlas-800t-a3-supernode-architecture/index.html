@@ -1,0 +1,625 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="基于华为官方《Atlas 800T A3 超节点 技术白皮书 07》拆解双抽屉 16-Die NPU 拓扑、7 平面 784 GB/s 灵衢总线、4×鲲鹏 920 非对称 PCIe/NVMe 亲和及 752T/626T SKU 差异，推导大模型推理优化落点。">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Atlas 800T A3 超节点硬件拓扑与大模型推理优化图鉴 · xLLM Notes">
+  <meta property="og:description" content="16-Die 双抽屉映射、7 平面 1:1 无收敛灵衢总线（784 GB/s vs 400G RoCE）、4×鲲鹏 920 非对称 NUMA/IO 交互拓扑浏览器与推理优化清单。">
+  <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
+  <title>Atlas 800T A3 超节点硬件拓扑与大模型推理优化图鉴 · xLLM Notes</title>
+  <link rel="stylesheet" href="../../assets/theme.css">
+  <style>
+    /* Interactive Chassis Topology Explorer */
+    .topo-zone-label {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin: 12px 0 6px;
+    }
+    .topo-zone-label:first-child { margin-top: 0; }
+    .topo-grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .topo-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .topo-node {
+      text-align: left;
+      padding: 9px 10px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--bg);
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .topo-node:hover { border-color: var(--accent-border); }
+    .topo-node.selected {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      box-shadow: 0 0 0 1.5px var(--accent);
+    }
+    .topo-node.linked {
+      border-color: var(--ok);
+      background: var(--ok-soft);
+    }
+    .topo-node.warn-link {
+      border-color: var(--terra);
+      background: var(--terra-soft);
+    }
+    .tn-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 4px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .tn-badge {
+      font-size: 10px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .tn-sub {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 3px;
+      line-height: 1.4;
+    }
+    .topo-detail {
+      margin-top: 14px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .td-card {
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--surface-alt);
+      font-size: 12.5px;
+    }
+    .td-k { font-family: var(--font-mono); font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    .td-v { color: var(--ink); line-height: 1.55; }
+
+    /* Interconnect Comparator */
+    .bw-bars {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin: 12px 0;
+    }
+    .bw-row {
+      display: grid;
+      grid-template-columns: 165px 1fr 112px;
+      gap: 10px;
+      align-items: center;
+      font-size: 12.5px;
+    }
+    .bw-lbl { font-family: var(--font-mono); font-weight: 600; color: var(--ink); }
+    .bw-track {
+      height: 24px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line);
+      background: var(--surface-alt);
+      overflow: hidden;
+    }
+    .bw-fill {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      padding-left: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: #fff;
+      white-space: nowrap;
+      transition: width 0.2s ease;
+    }
+    .bw-fill.lq { background: var(--ok); }
+    .bw-fill.roce { background: var(--terra); }
+    .bw-val { font-family: var(--font-mono); font-weight: 700; text-align: right; color: var(--ink); }
+    .stat-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .stat-card {
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+    }
+    .stat-k { font-size: 11.5px; color: var(--muted); }
+    .stat-v { font-family: var(--font-mono); font-size: 15px; font-weight: 700; color: var(--ink); margin-top: 3px; }
+    .stat-v.ok { color: var(--ok); }
+    .stat-v.warn { color: var(--terra); }
+
+    @media (max-width: 780px) {
+      .topo-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .topo-grid-2, .topo-detail, .stat-row { grid-template-columns: 1fr; }
+      .bw-row { grid-template-columns: 1fr; gap: 4px; }
+      .bw-val { text-align: left; }
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-inner">
+      <span class="brand"><a href="../../">xLLM Notes</a></span>
+      <span class="crumb">/ notes / atlas-800t-a3-supernode-architecture</span>
+    </div>
+  </div>
+
+  <div class="page">
+    <header>
+      <div class="eyebrow">Notes · Hardware Architecture · Atlas 800T A3 Whitepaper v07</div>
+      <h1>Atlas 800T A3 超节点硬件拓扑与大模型推理优化图鉴</h1>
+      <p class="subtitle">
+        对照华为官方《Atlas 800T A3 超节点 技术白皮书》（版本 07，2026-05-12），把容易被软件工程师忽略的底层物理拓扑——<strong>双抽屉 16-Die 映射、7 平面 784 GB/s 灵衢总线、4×鲲鹏 920 非对称 PCIe/NVMe 亲和、752T/626T 两档 SKU 与风冷降频边界</strong>——直接翻译成可落地的 LLM 推理架构与部署优化清单。
+      </p>
+      <div class="meta">
+        <span class="tag accent">Note</span>
+        <span class="tag">Atlas 800T A3</span>
+        <span class="tag">灵衢 1.0</span>
+        <span class="tag">NUMA &amp; Topology</span>
+        <span class="tag">2026-12-24</span>
+      </div>
+    </header>
+
+    <nav class="toc" aria-label="目录">
+      <a href="#specs">1. 官方核心规格基线</a>
+      <a href="#chassis">2. 单机 16-Die 与非对称 IO 浏览器</a>
+      <a href="#lingqu">3. 灵衢 7 平面 vs RoCE 参数面</a>
+      <a href="#numa">4. 4×鲲鹏 920 内存与绑核指南</a>
+      <a href="#sku">5. 752T/626T 与风冷功耗红线</a>
+    </nav>
+
+    <main>
+      <section id="specs">
+        <h2>1. 官方权威规格一览（对照单模组双 Die vs 单 Die）</h2>
+        <p>
+          写昇腾 A3 算子与 Roofline 建模时，最容易混用“<strong>单 NPU 模组（双 Die 封装，HiAM）</strong>”和“<strong>单逻辑 Die（<code>npu-smi</code> 显示的 1 个 Logic ID）</strong>”两套口径。下表严格按白皮书表 7-1 拆清换算关系：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>维度</th><th>整机（10U，8 模组 / 16 Die）</th><th>单 NPU 模组（双 Die）</th><th>单逻辑 Die（<code>npu-smi</code> 1 卡）</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>FP16 稠密算力（满血 752T）</strong></td>
+                <td><code>6.016 PFLOPS</code></td>
+                <td><code>752 TFLOPS</code></td>
+                <td><code>376 TFLOPS</code>（FP32 <code>99 TFLOPS</code>）</td>
+              </tr>
+              <tr>
+                <td><strong>FP16 稠密算力（626T 版）</strong></td>
+                <td><code>5.008 PFLOPS</code></td>
+                <td><code>626 TFLOPS</code></td>
+                <td><code>313 TFLOPS</code>（较 752T 低 <code>16.8%</code>）</td>
+              </tr>
+              <tr>
+                <td><strong>HBM 容量与带宽</strong></td>
+                <td><code>1,024 GB</code></td>
+                <td><code>128 GB</code> · <code>2 × 1600 GB/s</code></td>
+                <td><code>64 GB</code> · 峰值 <code>1.60 TB/s</code>（实测有效 <code>~1.46 TB/s</code>）</td>
+              </tr>
+              <tr>
+                <td><strong>灵衢 1.0 互联总线</strong></td>
+                <td>7 颗 L1 交换芯片 · <code>56 × 400G</code> 口</td>
+                <td><code>2 × 7 × 200G</code> · 双向 <strong><code>784 GB/s</code></strong></td>
+                <td>7 路 200G 平面 · 折合双向 <code>392 GB/s</code></td>
+              </tr>
+              <tr>
+                <td><strong>RoCE 参数面网络</strong></td>
+                <td>4 颗 CDR · <code>8 × 400G</code> 口（1:1 无收敛）</td>
+                <td><code>2 × 200G = 400 Gbps</code>（双向 <code>100 GB/s</code>）</td>
+                <td><code>200 Gbps</code>（单向 <code>25 GB/s</code>）</td>
+              </tr>
+              <tr>
+                <td><strong>Host CPU 与内存</strong></td>
+                <td>4×鲲鹏 920（<strong>320 核</strong>）· 最大 <code>4 TB</code> DDR5</td>
+                <td>—</td>
+                <td>每 CPU 80 核 / <code>140 MB</code> L3 / 8 通道 DDR5</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <strong>关键校准：</strong>白皮书给出的单 Die HBM 理论峰值是 <code>1.60 TB/s</code>，而我们在 <a href="../ascend-910a3-kernel-pitfalls/#baseline">A3 算子踩坑笔记</a> 真机压出的流式有效带宽约为 <code>1.46 TB/s</code>——相当于 <strong>91.25% 理论峰值</strong>，这也是 <a href="../../tools/roofline-memory-calc/">Roofline 估算器</a> 默认以 <code>1.46 TB/s</code> 划定真实物理地板的依据。
+        </div>
+      </section>
+
+      <section id="chassis">
+        <h2>2. 单机 16-Die 双抽屉与非对称 IO 拓扑浏览器</h2>
+        <p>
+          仔细核对白皮书图 5-1（逻辑结构）、表 6-3（NPU 模组映射）和 6.7.2 节（PCIe Riser 归属），能发现三个会直接影响推理性能的物理事实：① 16 个 <code>npu-smi</code> Logic ID 并非顺序排在同一抽屉；② 4 颗鲲鹏 CPU <strong>直接通过总线协议连在机内 7 颗 L1 灵衢交换芯片上</strong>；③ NVMe 和 PCIe 5.0 标卡在 4 颗 CPU 上<strong>高度不对称</strong>。点选下方任意部件查看物理归属与推理绑定建议：
+        </p>
+
+        <!-- Interactive Demo 1: Chassis Topology Explorer -->
+        <div class="demo-box" id="topo-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互图鉴：Atlas 800T A3 整机部件与亲和映射（点击任意节点） <span class="demo-badge">16-Die + 4-CPU</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn" id="topo-hi-tp2">高亮 TP2 偶奇亲和</button>
+              <button type="button" class="demo-btn" id="topo-hi-io">高亮 NVMe / SDI 亲和</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="topo-zone-label">NPU 抽屉 A2（4 双 Die 模组 = Logic ID 0..3, 8..11）</div>
+            <div class="topo-grid-4" id="topo-a2"></div>
+
+            <div class="topo-zone-label">NPU 抽屉 A1（4 双 Die 模组 = Logic ID 4..7, 12..15）</div>
+            <div class="topo-grid-4" id="topo-a1"></div>
+
+            <div class="topo-zone-label">CPU 抽屉（2 块基础板 = 4× 鲲鹏 920 · 320 核 · 直连 L1 灵衢总线）</div>
+            <div class="topo-grid-4" id="topo-cpu"></div>
+
+            <div class="topo-zone-label">前面板交换面（1:1 无收敛 L1 灵衢总线 + RoCE 参数面）</div>
+            <div class="topo-grid-2" id="topo-sw"></div>
+
+            <div class="topo-detail" id="topo-detail"></div>
+          </div>
+          <div class="demo-caption" id="topo-caption"></div>
+        </div>
+      </section>
+
+      <section id="lingqu">
+        <h2>3. 灵衢 7 平面（<code>784 GB/s</code>）vs RoCE（<code>400G</code>）：重新划定 PD 与大 EP 边界</h2>
+        <p>
+          Atlas 800T A3 超节点的核心杀招是<strong>两级 1:1 无收敛灵衢总线网络</strong>：L1 由每台服务器前面板的 4 块总线板（共 <strong>7 颗 L1 灵衢交换芯片</strong>）承载，L2 由机柜外的 <code>LingQu 630 V1</code> 交换设备通过光纤跨节点全互联——在 <strong>384 超节点（48 台服务器 = 384 NPU 模组 / 768 Die + 56 台 <code>LingQu 630 V1</code>）</strong>内，<strong>跨 48 台服务器任意两颗 NPU 模组间的双向理论带宽都高达 <code>784 GB/s</code></strong>，几乎与机内等效！
+        </p>
+        <p>
+          相比之下，每颗模组外接以太参数面（RoCE）的带宽只有 <code>400 Gbps</code>（单向 <code>50 GB/s</code> / 双向 <code>100 GB/s</code>），与灵衢总线相差 <strong><code>7.84×</code></strong>。在下方对比器切换超节点规模与推理负载看差距：
+        </p>
+
+        <!-- Interactive Demo 2: LingQu vs RoCE Comparator -->
+        <div class="demo-box" id="lq-demo">
+          <div class="demo-head">
+            <span class="demo-title">交互对比：灵衢超节点域 vs 跨超节点 RoCE 通信下界 <span class="demo-badge">7.84× Gap</span></span>
+            <div class="demo-controls">
+              <button type="button" class="demo-btn active" data-lq-wl="kv25k">PD KV 传输（25K 上下文）</button>
+              <button type="button" class="demo-btn" data-lq-wl="ep32">MoE 大 EP AllToAll</button>
+              <button type="button" class="demo-btn" data-lq-wl="tp4">Decode 64L TP4 同步</button>
+            </div>
+          </div>
+          <div class="demo-stage">
+            <div class="demo-controls" style="margin-bottom:12px;">
+              <span style="font-size:12.5px;color:var(--muted);margin-right:4px;">超节点规模：</span>
+              <button type="button" class="demo-btn" data-lq-scale="16">单机 (16 Die)</button>
+              <button type="button" class="demo-btn" data-lq-scale="64">64 超节点 (128 Die)</button>
+              <button type="button" class="demo-btn" data-lq-scale="192">192 超节点 (384 Die)</button>
+              <button type="button" class="demo-btn active" data-lq-scale="384">384 超节点 (48台 / 768 Die)</button>
+            </div>
+            <div class="bw-bars" id="lq-bars"></div>
+            <div class="stat-row" id="lq-stats"></div>
+          </div>
+          <div class="demo-caption" id="lq-caption"></div>
+        </div>
+
+        <ol>
+          <li><strong>PD 分离调度必须做“超节点域亲和”：</strong>把 Prefill 与 Decode 分组配对在同一个灵衢超节点域内，KV Push / Mooncake 传输走灵衢（<code>392 GB/s</code> 单向）而不是跨超节点 RoCE（<code>50 GB/s</code> 单向），可将长上下文 KV 传输压进亚毫秒/毫秒级。</li>
+          <li><strong>跨机大 EP（EP16 / EP32 / EP64）优先在超节点内展开：</strong>MoE Decode AllToAll 对小包延迟与全互联双分带宽极度敏感，只有放在 7 平面无收敛灵衢域内，才能把跨机 EP 跑出接近机内的吞吐效率。</li>
+          <li><strong>注意 7 平面负载均衡：</strong>每模组 <code>2×7×200G</code> 均匀挂在 7 颗 L1 芯片上，切分 AllToAll / KV 传输分片时避免把大流绑死在单个平面上。</li>
+        </ol>
+      </section>
+
+      <section id="numa">
+        <h2>4. 4×鲲鹏 920（320 核 / 4 TB DDR5）与非对称 IO 绑核指南</h2>
+        <p>
+          很多团队只把精力放在 NPU 核上，却在 Host 侧白白丢掉延迟和带宽。白皮书 6.5 / 6.7 节给出的 CPU、内存和外设拓扑直接指明了三项高收益优化：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>CPU 节点</th><th>CPU 基础板</th><th>直连 PCIe 5.0 槽位</th><th>直连 NVMe SSD</th><th>推荐绑定的推理服务组件</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong><code>CPU1</code></strong></td>
+                <td>BCU1 (CpuBoard1)</td>
+                <td><strong><code>Slot5</code></strong>（x16 全高全长 150W，<strong>唯一支持 SDI 6.0 / UB-NIC</strong>）</td>
+                <td><strong>无 NVMe！</strong></td>
+                <td>接入层 Router HTTP/RPC 线程、SDI 6.0 / UB-NIC 网络中断亲和（勿放 NVMe 重载）</td>
+              </tr>
+              <tr>
+                <td><strong><code>CPU2</code></strong></td>
+                <td>BCU1 (CpuBoard1)</td>
+                <td><strong>无 PCIe Riser！</strong></td>
+                <td>直连 NVMe</td>
+                <td>权重冷启加载、NVMe KV 卸载读写、XGrammar 8 线程 bitmask 构图</td>
+              </tr>
+              <tr>
+                <td><strong><code>CPU3</code></strong></td>
+                <td>BCU2 (CpuBoard2)</td>
+                <td><code>Slot1</code> (x16, 75W) + <code>Slot3</code> (x8, 75W)</td>
+                <td>直连 NVMe</td>
+                <td>业务网卡 / NVMe 混合负载、Scheduler 主线程</td>
+              </tr>
+              <tr>
+                <td><strong><code>CPU4</code></strong></td>
+                <td>BCU2 (CpuBoard2)</td>
+                <td><code>Slot2</code> (x8, 75W, 1880 RAID 位) + <code>Slot4</code> (x8, 75W)</td>
+                <td>直连 NVMe</td>
+                <td>系统盘 RAID / NVMe 权重缓存、后台监控与异步拷贝调度</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <ul>
+          <li><strong>Host 二层 KV 池化容量红利 + 1DPC/2DPC 频率权衡：</strong>4 TB Host DDR5 是整机 1 TB HBM 的 4 倍，配合 CPU 直连 L1 灵衢总线的架构，非常契合 <a href="../kv-cache-block-management/"><code>HierarchyBlockManagerPool</code></a> 做长上下文 <code>D2G / H2D</code> 缓存池。注意白皮书表 6-7：<strong>1DPC（32 根，2 TB）跑 <code>5200 MT/s</code>，满配 2DPC（64 根，4 TB）降频至 <code>4800 MT/s</code>（-7.7%）</strong>，且必须 4 颗 CPU 通道全均衡安装，否则带宽大幅折损。</li>
+          <li><strong>重型 CPU 线程按 80 核 / 140 MB L3 隔离：</strong>将 Router（32 线程）、XGrammar 并行构图（8 线程）和引擎 worker 线程按 NUMA 绑核，防止跨基础板争抢 L3 和内存控制器。</li>
+        </ul>
+      </section>
+
+      <section id="sku">
+        <h2>5. <code>752T vs 626T</code> SKU 区分与风冷/电源降频排障</h2>
+        <p>
+          如果同一份代码、同一个容器镜像，在两台外表完全一样的 Atlas 800T A3 机器上跑出 10–17% 的 Prefill/高批 Decode 性能差，先别急着怀疑编译器，优先按白皮书排查这三条硬件边界：
+        </p>
+        <ol>
+          <li><strong>核对 <code>752T</code> vs <code>626T</code> 芯片 SKU（白皮书 06/07 版新增）：</strong>两款机型外框与 HBM 相同，但单 Die FP16 算力分别是 <code>376 TFLOPS</code>（16.2 kW）和 <code>313 TFLOPS</code>（15.4 kW），相差 <strong><code>16.8%</code></strong>。在 Compute-Bound 的 Prefill 或大 Batch Decode 场景下差异非常显著，Roofline 建模与压测台账必须记录实机 SKU。</li>
+          <li><strong>查风冷 LAAC 与单风扇降额：</strong>整机满载 <code>16.2 kW / 10U</code> 需高达 <code>1750 CFM</code> 风量；任一抽屉发生单风扇故障（4+1 热插拔）虽然不会立刻宕机，但<strong>产品允许环温规格直降 <code>5°C</code></strong>，极易在长稳压测中触发静默热降频。</li>
+          <li><strong>查双路 PSU 电压与 5+1 冗余：</strong>交流输入低于 <code>200V AC</code> 或直流低于 <code>240V DC</code> 时，单电源模块输出功率跌破 <code>3 kW</code>，整机失去 <code>5+1</code> 供电冗余并可能触发功耗封顶限频。</li>
+        </ol>
+      </section>
+
+      <div class="series-nav">
+        <div class="series-nav-title">延伸阅读 · 昇腾 A3 硬件与算子全景</div>
+        <div class="series-grid">
+          <a class="series-link" href="../ascend-910a3-kernel-pitfalls/">
+            <span class="series-role">微架构踩坑</span>
+            <span class="series-name">Ascend 910 A3 算子调优踩坑与证伪笔记</span>
+            <span class="series-hint">aclrtNotify 1-bit 死锁、192 MiB L2 与 16 KiB AIV I-Cache</span>
+          </a>
+          <a class="series-link" href="../../tools/roofline-memory-calc/">
+            <span class="series-role">Roofline 工具</span>
+            <span class="series-name">LLM 混合模型显存与 Roofline 估算器</span>
+            <span class="series-hint">已内置 752T / 626T 两档 SKU 与灵衢/RoCE KV 传输对比</span>
+          </a>
+          <a class="series-link" href="../pd-disagg-serving-pitfalls/">
+            <span class="series-role">分布式部署</span>
+            <span class="series-name">PD 分离集群生产排障原理</span>
+            <span class="series-hint">超节点域内 PD 配对、KV Credit 均分与租约死锁</span>
+          </a>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script defer src="../../assets/article.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      /* ========== Demo 1: Chassis 16-Die & Asymmetric IO Topology Explorer ========== */
+      const NODES = {
+        acu1: { zone: "a2", name: "ACU1 · Slot1", badge: "ID 0, 1", sub: "双 Die 128GB · QSFP-DD 8/7",
+          loc: "NPU 抽屉 A2 / Slot1（Logic ID 0 & 1）",
+          wire: "同模组 0↔1 片内直连（SIO）；出 2×7×200G 连全部 7 颗 L1 灵衢芯片 + 2×200G RoCE",
+          advice: "TP2 严格绑 0,1 同模组偶奇配对；TP4 建议 0,1 + 2,3（同抽屉 A2）配合 Hier2 两级归约。",
+          links: ["sw-lq", "sw-roce"] },
+        acu2: { zone: "a2", name: "ACU2 · Slot2", badge: "ID 2, 3", sub: "双 Die 128GB · QSFP-DD 6/5",
+          loc: "NPU 抽屉 A2 / Slot2（Logic ID 2 & 3）",
+          wire: "同模组 2↔3 片内直连（SIO）；出 2×7×200G 灵衢 + 2×200G RoCE",
+          advice: "与 ACU1 (0,1) 同处抽屉 A2，组合为连续 TP4 单元 (0..3) 走线最短最对称。",
+          links: ["sw-lq", "sw-roce"] },
+        acu5: { zone: "a2", name: "ACU5 · Slot3", badge: "ID 8, 9", sub: "双 Die 128GB · QSFP-DD 8/7",
+          loc: "NPU 抽屉 A2 / Slot3（Logic ID 8 & 9）",
+          wire: "同模组 8↔9 片内直连（SIO）；与 ACU1/2/6 同属抽屉 A2",
+          advice: "注意 Logic ID 8,9 物理上在抽屉 A2 而非紧邻 4..7；做 TP8 切片时勿误以为 0..7 都在同一抽屉。",
+          links: ["sw-lq", "sw-roce"] },
+        acu6: { zone: "a2", name: "ACU6 · Slot4", badge: "ID 10, 11", sub: "双 Die 128GB · QSFP-DD 6/5",
+          loc: "NPU 抽屉 A2 / Slot4（Logic ID 10 & 11）",
+          wire: "同模组 10↔11 片内直连（SIO）；出 2×7×200G 灵衢 + 2×200G RoCE",
+          advice: "与 ACU5 (8,9) 组成抽屉 A2 的第二组 TP4（8..11），适合 PD 混部或双实例 TP4 隔离。",
+          links: ["sw-lq", "sw-roce"] },
+
+        acu3: { zone: "a1", name: "ACU3 · Slot1", badge: "ID 4, 5", sub: "双 Die 128GB · QSFP-DD 4/3",
+          loc: "NPU 抽屉 A1 / Slot1（Logic ID 4 & 5）",
+          wire: "同模组 4↔5 片内直连（SIO）；出 2×7×200G 灵衢 + 2×200G RoCE",
+          advice: "位于抽屉 A1；与 ACU4 (6,7) 组成一组物理同抽屉 TP4（4..7），热区与 A2 物理隔离。",
+          links: ["sw-lq", "sw-roce"] },
+        acu4: { zone: "a1", name: "ACU4 · Slot2", badge: "ID 6, 7", sub: "双 Die 128GB · QSFP-DD 2/1",
+          loc: "NPU 抽屉 A1 / Slot2（Logic ID 6 & 7）",
+          wire: "同模组 6↔7 片内直连（SIO）；出 2×7×200G 灵衢 + 2×200G RoCE",
+          advice: "与 ACU3 (4,5) 组成 TP4 (4..7)；单抽屉 LAAC 液冷+5 风扇独立散热，便于按抽屉排查热降频。",
+          links: ["sw-lq", "sw-roce"] },
+        acu7: { zone: "a1", name: "ACU7 · Slot3", badge: "ID 12, 13", sub: "双 Die 128GB · QSFP-DD 4/3",
+          loc: "NPU 抽屉 A1 / Slot3（Logic ID 12 & 13）",
+          wire: "同模组 12↔13 片内直连（SIO）；出 2×7×200G 灵衢 + 2×200G RoCE",
+          advice: "与 ACU8 (14,15) 组成抽屉 A1 的第二组 TP4（12..15）。",
+          links: ["sw-lq", "sw-roce"] },
+        acu8: { zone: "a1", name: "ACU8 · Slot4", badge: "ID 14, 15", sub: "双 Die 128GB · QSFP-DD 2/1",
+          loc: "NPU 抽屉 A1 / Slot4（Logic ID 14 & 15）",
+          wire: "同模组 14↔15 片内直连（SIO）；出 2×7×200G 灵衢 + 2×200G RoCE",
+          advice: "Logic ID 14,15；整机 16 Die 满载时 8 模组通过 7 颗 L1 灵衢交换芯片全互联。",
+          links: ["sw-lq", "sw-roce"] },
+
+        cpu1: { zone: "cpu", name: "CPU1 · BCU1", badge: "80C / 140M L3", sub: "Slot5 x16 150W (SDI 6.0) · 无 NVMe",
+          loc: "CPU 基础板 1 (BCU1) · 16 槽 DDR5（8 通道）",
+          wire: "直连 L1 灵衢总线 + PCIe 5.0 Slot5（唯一全高全长 150W，唯一支持 SDI 6.0 / UB-NIC）；不接 NVMe！",
+          advice: "把接入层 Router HTTP/RPC 与 SDI 6.0 / UB-NIC 网络中断绑到 CPU1；切勿把 NVMe 权重加载或落盘线程绑在这里。",
+          links: ["sw-lq"] },
+        cpu2: { zone: "cpu", name: "CPU2 · BCU1", badge: "80C / 140M L3", sub: "直连 NVMe · 无 PCIe Riser!",
+          loc: "CPU 基础板 1 (BCU1) · 16 槽 DDR5（8 通道）",
+          wire: "直连 L1 灵衢总线 + 直连 NVMe SSD；不接任何 PCIe Riser 扩展槽！",
+          advice: "非常适合承接 NVMe 权重冷启加载、本地 SSD KV 卸载以及 XGrammar 8 线程 bitmask 构图，与网卡中断零冲突。",
+          links: ["sw-lq"] },
+        cpu3: { zone: "cpu", name: "CPU3 · BCU2", badge: "80C / 140M L3", sub: "Slot1(x16)/Slot3(x8) + NVMe",
+          loc: "CPU 基础板 2 (BCU2) · 16 槽 DDR5（8 通道）",
+          wire: "直连 L1 灵衢总线 + PCIe 5.0 Slot1(x16)/Slot3(x8) + 直连 NVMe SSD",
+          advice: "IO 最均衡的 Socket；适合挂接业务网卡、Scheduler 主线程与 Host KV 缓存池（D2G/H2D）工作线程。",
+          links: ["sw-lq"] },
+        cpu4: { zone: "cpu", name: "CPU4 · BCU2", badge: "80C / 140M L3", sub: "Slot2(RAID)/Slot4(x8) + NVMe",
+          loc: "CPU 基础板 2 (BCU2) · 16 槽 DDR5（8 通道）",
+          wire: "直连 L1 灵衢总线 + PCIe 5.0 Slot2(x8, 1880 RAID 卡专位)/Slot4(x8) + 直连 NVMe",
+          advice: "承载 SATA RAID 系统盘与 NVMe 存储队列，适合跑日志/监控/离线加载与剩余 Host KV 缓冲。",
+          links: ["sw-lq"] },
+
+        "sw-lq": { zone: "sw", name: "灵衢总线面（7 颗 L1 交换芯片）", badge: "784 GB/s 双向", sub: "3×灵衢总线板(6芯) + 1×混合板(1芯) · 56×400G 外口",
+          loc: "前面板竖插 4 块总线板（1:1 无收敛 Clos L1）",
+          wire: "下行通过 Venus 盲插直连全部 8 个 NPU 模组 + 4 颗鲲鹏 CPU；上行经光纤连 LingQu 630 V1 组成 64–384 超节点。",
+          advice: "PD 分离 KV Transfer 与 MoE 大 EP AllToAll 务必优先走灵衢平面（比 RoCE 快 ~7.8×），并注意 7 平面均衡打散。",
+          links: ["acu1", "acu2", "acu5", "acu6", "acu3", "acu4", "acu7", "acu8", "cpu1", "cpu2", "cpu3", "cpu4"] },
+        "sw-roce": { zone: "sw", name: "RoCE 参数面（4 颗 CDR 芯片）", badge: "400G / 模组", sub: "位于混合板 · 前面板 8×400G QSFP-DD（1:1 无收敛）",
+          loc: "前面板灵衢总线和以太混合板（仅连 NPU）",
+          wire: "每 NPU 模组出 2×200G 经 CDR 连外部以太 RoCE 交换机（单向 50 GB/s / 双向 100 GB/s）。",
+          advice: "用于跨超节点（超出 384 规模）的 scale-out 通信；PD 分离或大 EP 跨超节点退化到 RoCE 时带宽会骤降近 8 倍。",
+          links: ["acu1", "acu2", "acu5", "acu6", "acu3", "acu4", "acu7", "acu8"] }
+      };
+
+      let selId = "acu1";
+      let highlightPreset = null;
+
+      function renderTopo() {
+        const zones = { a2: document.getElementById("topo-a2"), a1: document.getElementById("topo-a1"), cpu: document.getElementById("topo-cpu"), sw: document.getElementById("topo-sw") };
+        Object.values(zones).forEach((z) => { z.innerHTML = ""; });
+        const cur = NODES[selId];
+
+        Object.entries(NODES).forEach(([id, n]) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          let cls = "topo-node";
+          if (highlightPreset === "tp2") {
+            if (id === "acu1" || id === "acu2") cls += " linked";
+            else if (id === "sw-lq") cls += " selected";
+          } else if (highlightPreset === "io") {
+            if (id === "cpu1") cls += " selected";
+            else if (id === "cpu2" || id === "cpu3" || id === "cpu4") cls += " warn-link";
+          } else {
+            if (id === selId) cls += " selected";
+            else if (cur.links.includes(id)) cls += " linked";
+          }
+          btn.className = cls;
+          btn.innerHTML =
+            `<div class="tn-head"><span>${n.name}</span><span class="tn-badge">${n.badge}</span></div>` +
+            `<div class="tn-sub">${n.sub}</div>`;
+          btn.addEventListener("click", () => { highlightPreset = null; selId = id; renderTopo(); });
+          zones[n.zone].appendChild(btn);
+        });
+
+        const det = document.getElementById("topo-detail");
+        const cap = document.getElementById("topo-caption");
+        if (highlightPreset === "tp2") {
+          det.innerHTML =
+            `<div class="td-card"><div class="td-k">TP2 绑定原则</div><div class="td-v">严格按<strong>偶奇配对</strong>（<code>0-1</code>、<code>2-3</code>、<code>4-5</code>...），吃满同模组片内 SIO 直连。</div></div>` +
+            `<div class="td-card"><div class="td-k">TP4 抽屉亲和</div><div class="td-v">优先同抽屉相邻 2 模组：<code>0..3</code> / <code>8..11</code>（抽屉 A2）、<code>4..7</code> / <code>12..15</code>（抽屉 A1）。</div></div>` +
+            `<div class="td-card"><div class="td-k">常见踩坑</div><div class="td-v">不要误把 <code>0..7</code> 当作同一抽屉——<code>4..7</code> 实际在抽屉 A1，而 <code>8..11</code> 才在抽屉 A2！</div></div>`;
+          cap.textContent = "高亮显示：抽屉 A2 的 ACU1 (0,1) + ACU2 (2,3) 同抽屉 TP4 亲和组合，经 7 颗 L1 灵衢芯片对称互联。";
+        } else if (highlightPreset === "io") {
+          det.innerHTML =
+            `<div class="td-card"><div class="td-k">CPU1 专属：网络 / SDI 6.0</div><div class="td-v">唯一支持 150W SDI 6.0 / UB-NIC 的 <code>Slot5</code> 在 CPU1，但 <strong>CPU1 下没有 NVMe</strong>。</div></div>` +
+            `<div class="td-card"><div class="td-k">CPU2 专属：纯 NVMe / CPU 算力</div><div class="td-v">CPU2 直连 NVMe 但<strong>无任何 PCIe Riser</strong>，最适合权重加载与 XGrammar 构图。</div></div>` +
+            `<div class="td-card"><div class="td-k">CPU3 / CPU4：混合 IO</div><div class="td-v">同时挂接 NVMe 与 Slot1–Slot4（Slot2 为 1880 RAID 卡专位），适合 Scheduler 与 Host KV 池。</div></div>`;
+          cap.textContent = "高亮显示：4 颗鲲鹏 920 的外设拓扑高度不对称，按业务类型绑核可避免跨 Socket 转发与内存通道拥塞。";
+        } else {
+          det.innerHTML =
+            `<div class="td-card"><div class="td-k">物理位置与标识</div><div class="td-v">${cur.loc}</div></div>` +
+            `<div class="td-card"><div class="td-k">高速互联走线</div><div class="td-v">${cur.wire}</div></div>` +
+            `<div class="td-card"><div class="td-k">xLLM 推理优化建议</div><div class="td-v">${cur.advice}</div></div>`;
+          cap.textContent = `当前选中：${cur.name}（绿色高亮为直接相连的核心域；点击任意其他节点可切换查看）。`;
+        }
+      }
+
+      document.getElementById("topo-hi-tp2").addEventListener("click", () => { highlightPreset = "tp2"; renderTopo(); });
+      document.getElementById("topo-hi-io").addEventListener("click", () => { highlightPreset = "io"; renderTopo(); });
+      renderTopo();
+
+      /* ========== Demo 2: LingQu 7-Plane vs RoCE Comparator ========== */
+      const SCALES = {
+        "16":  { label: "单机 (16 Die)", cfg: "1 台服务器（纯 L1 7 芯片）", note: "纯机内 7 颗 L1 灵衢交换芯片全互联，零跨机光跳数。" },
+        "64":  { label: "64 超节点 (128 Die)", cfg: "8 台服务器 + L2 灵衢 7 平面", note: "8 台服务器经 L1+L2 灵衢总线 7 平面无收敛全互联，跨机同样双向 784 GB/s。" },
+        "192": { label: "192 超节点 (384 Die)", cfg: "24 台服务器 + L2 灵衢 7 平面", note: "24 台服务器 7 平面无收敛全互联，适合超大规模 PD 分离 + MoE 大 EP 部署。" },
+        "384": { label: "384 超节点 (768 Die)", cfg: "48 台服务器 + 56 台 LingQu 630 V1", note: "白皮书标准满配：48 台服务器 + 56 台 LingQu 630 V1 光纤 7 平面 1:1 无收敛全互联！" }
+      };
+
+      const WORKLOADS = {
+        kv25k: {
+          name: "PD 单条 25K 上下文 KV+GDN 推送（约 1,400 MiB）",
+          bytesMB: 1400,
+          unit: "ms",
+          lqBwGBs: 392, // unidirectional per module
+          roceBwGBs: 50,
+          explain: "单条 25K 长上下文跨节点推 KV：在灵衢超节点域内纯带宽下界仅 ~3.7 ms，若被迫跨超节点走 400G RoCE 则飙升至 ~29.4 ms（慢 7.84×），直接拖慢首 Token TTFT！"
+        },
+        ep32: {
+          name: "MoE 大 EP32 单步 AllToAll（B=64，约 256 MiB 有效载荷）",
+          bytesMB: 256,
+          unit: "ms",
+          lqBwGBs: 392,
+          roceBwGBs: 50,
+          explain: "大 EP Decode 每层两次 AllToAll：灵衢 7 平面无收敛域纯传输下界 ~0.68 ms，而 400G RoCE 下界高达 ~5.37 ms——这就是为什么跨机大 EP 必须留在同一灵衢超节点内。"
+        },
+        tp4: {
+          name: "64L Decode TP4 128 次归约总流量（B=16，约 96 MiB）",
+          bytesMB: 96,
+          unit: "ms",
+          lqBwGBs: 392,
+          roceBwGBs: 50,
+          explain: "小包高频 TP 同步在灵衢上纯带宽下界仅 ~0.26 ms（配合无锁 PeerNorm 消除 HCCL 发射税后可将通信压至 0.2%），走 RoCE 则带宽与微秒级延迟双双失守。"
+        }
+      };
+
+      let curScale = "384";
+      let curWl = "kv25k";
+      const wlBtns = Array.from(document.querySelectorAll("[data-lq-wl]"));
+      const scBtns = Array.from(document.querySelectorAll("[data-lq-scale]"));
+      const elBars = document.getElementById("lq-bars");
+      const elStats = document.getElementById("lq-stats");
+      const elLqCap = document.getElementById("lq-caption");
+
+      function renderLq() {
+        wlBtns.forEach((b) => b.className = "demo-btn" + (b.dataset.lqWl === curWl ? " active" : ""));
+        scBtns.forEach((b) => b.className = "demo-btn" + (b.dataset.lqScale === curScale ? " active" : ""));
+        const sc = SCALES[curScale];
+        const wl = WORKLOADS[curWl];
+
+        const bytes = wl.bytesMB * 1024 * 1024;
+        const lqMs = (bytes / (wl.lqBwGBs * 1e9)) * 1000;
+        const roceMs = (bytes / (wl.roceBwGBs * 1e9)) * 1000;
+        const ratio = roceMs / lqMs;
+
+        elBars.innerHTML =
+          `<div class="bw-row">` +
+          `<div class="bw-lbl">灵衢 1.0 (392 GB/s 单向/模组)</div>` +
+          `<div class="bw-track"><div class="bw-fill lq" style="width:${(lqMs / roceMs * 100).toFixed(1)}%">${lqMs.toFixed(2)} ms</div></div>` +
+          `<div class="bw-val" style="color:var(--ok);">${lqMs.toFixed(2)} ms</div>` +
+          `</div>` +
+          `<div class="bw-row">` +
+          `<div class="bw-lbl">RoCE 400G (50 GB/s 单向/模组)</div>` +
+          `<div class="bw-track"><div class="bw-fill roce" style="width:100%">${roceMs.toFixed(2)} ms（带宽受限 ${ratio.toFixed(2)}×）</div></div>` +
+          `<div class="bw-val" style="color:var(--terra);">${roceMs.toFixed(2)} ms</div>` +
+          `</div>`;
+
+        elStats.innerHTML =
+          `<div class="stat-card"><div class="stat-k">当前超节点规模</div><div class="stat-v">${sc.label}</div></div>` +
+          `<div class="stat-card"><div class="stat-k">硬件配置（无收敛 Clos）</div><div class="stat-v ok">${sc.cfg}</div></div>` +
+          `<div class="stat-card"><div class="stat-k">灵衢相对 RoCE 带宽倍率</div><div class="stat-v ok">${ratio.toFixed(2)}×（784 vs 100 GB/s）</div></div>`;
+
+        elLqCap.textContent = `${wl.name} — ${wl.explain}（${sc.note}）`;
+      }
+
+      wlBtns.forEach((b) => b.addEventListener("click", () => { curWl = b.dataset.lqWl; renderLq(); }));
+      scBtns.forEach((b) => b.addEventListener("click", () => { curScale = b.dataset.lqScale; renderLq(); }));
+      renderLq();
+    })();
+  </script>
+</body>
+</html>

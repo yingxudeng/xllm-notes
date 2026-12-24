@@ -37,8 +37,8 @@
           aria-label="过滤文章"
         >
         <div class="filter-bar" style="margin:0;">
-          <button type="button" class="filter-pill active" data-sec-filter="all">全部 (14)</button>
-          <button type="button" class="filter-pill" data-sec-filter="notes">知识沉淀 (9)</button>
+          <button type="button" class="filter-pill active" data-sec-filter="all">全部 (15)</button>
+          <button type="button" class="filter-pill" data-sec-filter="notes">知识沉淀 (10)</button>
           <button type="button" class="filter-pill" data-sec-filter="reports">设计报告 (3)</button>
           <button type="button" class="filter-pill" data-sec-filter="tools">实用工具 (2)</button>
         </div>
@@ -62,6 +62,7 @@
         <div class="track-item">
           <div class="track-name">② 昇腾 A3 算子与极限推理</div>
           <div class="track-links">
+            <a href="notes/atlas-800t-a3-supernode-architecture/">Atlas 800T A3 拓扑</a><span class="track-sep">→</span>
             <a href="notes/ascend-910a3-kernel-pitfalls/">A3 踩坑与证伪</a><span class="track-sep">→</span>
             <a href="notes/top-p-certificate-and-peernorm/">Top-64 证书 &amp; PeerNorm</a><span class="track-sep">→</span>
             <a href="notes/mtp3-xgrammar-constrained-decoding/">MTP3 + XGrammar</a><span class="track-sep">→</span>
@@ -90,6 +91,18 @@
       <h2>知识沉淀 <span class="count">notes/</span></h2>
       <p class="section-note">跨 PR 的原理、硬件踩坑与方法论，会随真机经验持续更新。</p>
       <div class="cards">
+        <a class="card" href="notes/atlas-800t-a3-supernode-architecture/">
+          <div class="card-title">Atlas 800T A3 超节点硬件拓扑与大模型推理优化图鉴</div>
+          <p class="card-desc">
+            对照华为官方白皮书 v07 拆解双抽屉 16-Die 映射、7 平面 784 GB/s 灵衢总线 vs 400G RoCE（7.84× 差距）、4×鲲鹏 920 非对称 PCIe/NVMe 亲和及 752T/626T SKU，附交互整机拓扑浏览器与带宽对比器。
+          </p>
+          <div class="card-meta">
+            <span class="badge interactive">交互演示</span>
+            <span class="badge">Atlas 800T A3</span>
+            <span class="badge">灵衢 1.0</span>
+            <span class="badge date">2026-12-24</span>
+          </div>
+        </a>
         <a class="card" href="notes/top-p-certificate-and-peernorm/">
           <div class="card-title">Decode 采样与跨卡通信极限优化：Top-64 证书与无锁 PeerNorm</div>
           <p class="card-desc">
@@ -248,25 +261,25 @@
         <a class="card" href="tools/roofline-memory-calc/">
           <div class="card-title">LLM 混合模型显存与 Roofline 估算器</div>
           <p class="card-desc">
-            支持 Qwen3.5-27B / 35B-A3B / Dense-32B 与自定义模型、Ascend 910 A3 / H100 / H20 / B200；区分 BF16 / W8A8 / W4A16 算力上限、MTP 几何接受率与 MoE 专家并集，实时计算 HBM、L2 拐点与动态 Roofline 曲线。
+            支持 Qwen3.5-27B / 35B-A3B / Dense-32B 与自定义模型、Ascend 910 A3 (752T / 626T) / H100 / H20 / B200；区分 BF16 / W8A8 / W4A16 算力上限、MTP 几何接受率、MoE 专家并集与灵衢/RoCE PD KV 传输对比。
           </p>
           <div class="card-meta">
             <span class="badge interactive">交互计算器</span>
             <span class="badge">Roofline</span>
             <span class="badge">HBM &amp; L2</span>
-            <span class="badge date">2026-12-19</span>
+            <span class="badge date">2026-12-24</span>
           </div>
         </a>
         <a class="card" href="tools/ascend-910a3-cheatsheet/">
           <div class="card-title">Ascend 910 A3 / CANN 9 排障速查卡</div>
           <p class="card-desc">
-            一页直查 14 条真机高频故障（507028、507035、507018、FIXP、EZ1001、aclrtNotify 1-bit 死锁、192 MiB L2 与 16 KiB I-Cache），按 / 秒搜，附可持久化 6 项上线前自检清单。
+            一页直查 15 条真机高频故障（507028、507035、507018、FIXP、EZ1001、aclrtNotify 1-bit 死锁、192 MiB L2、16 KiB I-Cache 及 626T/风冷/跨模组 TP2 失配），按 / 秒搜，附可持久化 6 项上线前自检清单。
           </p>
           <div class="card-meta">
             <span class="badge interactive">交互速查</span>
             <span class="badge">Ascend 910 A3</span>
             <span class="badge">CANN 9</span>
-            <span class="badge date">2026-12-19</span>
+            <span class="badge date">2026-12-24</span>
           </div>
         </a>
       </div>
